@@ -1,0 +1,287 @@
+# crdt-store — Architecture & Plan
+
+Status: draft, 2026-12-07. Phase 0 done (see `migrations/` for the live schema).
+
+A Rust service that stores and syncs Yjs (yrs) documents. Postgres is the hot store and
+object storage (GCS first, via `object_store`) is the cold store. It ships with TypeScript and
+Rust clients.
+
+---
+
+## 1. Design basics
+
+- **Wire protocol:** standard y-protocols (sync step 1/2, update, awareness) over WebSocket, so
+  stock Yjs providers work. One optional extension message for persistence acks (§3.2).
+- **Auth:** a server token for backends; backends mint short-lived client tokens scoped to one
+  doc and a permission (§6).
+- **Doc lifecycle:** one in-memory `yrs::Doc` per active doc, evicted when idle (§3.6).
+- **Persistence:** an append-only log of updates in Postgres, compacted into snapshots and
+  archived to object storage (§3.4, §3.5). Updates are never acked before they are committed,
+  and storage is never rewritten wholesale.
+- **yrs:** 0.28, storing raw v1 updates directly (no `yrs-kvstore`).
+
+---
+
+## 2. Guarantees we want
+
+- **G1 Durable ack:** The server broadcasts an update to peers, or acks it to the sender, only
+  after the update is committed to Postgres.
+- **G2 No lost edits on crash:** After `kill -9`, every acked update survives. Unacked updates
+  are re-sent by clients on reconnect (Yjs sync step 1/2 does this already when the client still
+  has its state).
+- **G3 Multi-writer safe:** Any number of server processes can accept writes for the same doc
+  without losing data. CRDT updates commute, so the log only needs to append. Single-writer
+  coordination is needed only for compaction.
+- **G4 Bounded hot storage:** Docs that go cold move to object storage, and Postgres keeps only
+  a metadata row.
+- **G5 History:** Optional point-in-time snapshots in object storage.
+
+---
+
+## 3. Components
+
+```
+ browser / node                      rust app
+ ┌──────────────────┐               ┌──────────────────┐
+ │ @crdt-store/      │               │ crdt-store-client │
+ │  client (provider)│               │  (sdk + sync)     │
+ │  sdk (server-side)│               └────────┬─────────┘
+ └────────┬─────────┘                        │
+          │  WS (y-protocols + ack ext) / HTTP│
+ ┌────────▼───────────────────────────────────▼────────────┐
+ │                  crdt-store-server (axum)                │
+ │  auth ─ router ─ DocRegistry ─ DocActor (per active doc) │
+ │                     │            │  yrs::Doc + awareness │
+ │                     │            │  group-commit writer  │
+ │            Compactor│  Archiver  │  broadcast            │
+ └─────────────────────┼────────────┼──────────────────────┘
+          LISTEN/NOTIFY│            │ INSERT update log
+ ┌─────────────────────▼────────────▼───┐   ┌──────────────────────┐
+ │ Postgres (hot)                       │   │ object_store (cold)   │
+ │ docs, doc_updates, doc_snapshots     │──▶│ GCS / S3 / Azure / fs │
+ └──────────────────────────────────────┘   └──────────────────────┘
+```
+
+### 3.1 DocActor (one per active doc, one tokio task)
+
+All mutations of a doc go through a single task, which avoids lock juggling on `yrs::Doc`.
+
+Write path for an incoming `SyncStep2` or `Update` message:
+
+1. Decode and validate it with `Update::decode_v1`. Malformed or oversized updates are rejected
+   before anything touches storage.
+2. Push it into a **group-commit buffer**. The actor flushes the buffer every ≤5ms (configurable)
+   or when it reaches N bytes: one `INSERT ... VALUES (...), (...)` in one transaction, which
+   returns the assigned `seq` values.
+3. After the commit: apply the update to the in-memory doc, broadcast it to local peers, send an
+   ack to the sender, and `NOTIFY` other nodes.
+4. If the commit fails, apply nothing, send the sender an error, and close the connection. The
+   client re-syncs on reconnect, and its state vector sync re-sends the missing data.
+
+Reads (`SyncStep1` from a new client) are answered from the in-memory doc. The doc only ever
+contains committed data, so a read can never show state that might be lost.
+
+### 3.2 Ack extension (optional for clients)
+
+The y-protocols message type namespace is open. We add one server→client message:
+`MSG_PERSISTED = 100`, which carries the client's last persisted local clock (or a seq).
+
+- Stock `y-websocket` clients ignore unknown types, so they still work. They get G1 implicitly,
+  because peers only see committed data, but they cannot tell when their own edit is saved.
+- `@crdt-store/client` uses the ack to show "saved" status and to refuse to drop local state
+  until the server has acked it.
+
+### 3.3 Cross-node fanout (G3)
+
+Every node can serve every doc. Postgres is the source of truth.
+
+- After a commit, run `NOTIFY doc_updates, '<doc_id>:<seq>'`. The payload is small; the 8KB
+  limit is not an issue.
+- Each node `LISTEN`s once. When a doc is active locally and the notified seq is greater than
+  that doc's `applied_seq`, the actor fetches `WHERE seq > applied_seq` and applies the rows.
+- Lost notifications are harmless: each actor also polls its doc every few seconds as a safety
+  net. Updates are idempotent, so applying one twice is a no-op in Yjs.
+
+**Deferred:** v1 is single-server (decision 2026-12-07). The storage design stays
+multi-writer-safe, so fanout can be added later without a data migration.
+
+### 3.4 Compactor
+
+The log grows without bound, so it has to be compacted.
+
+- Trigger: a doc has more than `COMPACT_MAX_ROWS` uncompacted updates or more than
+  `COMPACT_MAX_BYTES` of them, or it is being evicted.
+- Run it in one transaction holding `pg_try_advisory_xact_lock(hash(doc_id))`, so there is a
+  single compactor per doc even with multiple nodes:
+  1. load the latest snapshot plus the updates in `(snapshot_seq, S]`;
+  2. merge them (`yrs` `merge_updates_v1`, or apply to a fresh Doc and `encode_state_as_update_v1`);
+  3. write a new `doc_snapshots` row at `seq = S`;
+  4. delete the `doc_updates` rows with `seq <= S`.
+- Updates that arrive concurrently get `seq > S` and are left alone.
+
+### 3.5 Archiver (hot → cold) and loader
+
+- **Archive:** For a doc idle for more than `ARCHIVE_AFTER` (for example 7d): compact it, PUT
+  the snapshot to `{location}/docs/{doc_id}/snapshots/{seq:020}.ybin`, PUT the manifest
+  `{location}/docs/{doc_id}/manifest.json`, then in one PG transaction set
+  `docs.cold_seq = S, docs.tier = 'cold'` and delete the hot snapshot rows.
+  - Order matters. The object write must succeed **before** the PG delete. A crash in between
+    leaves a duplicate, never a loss.
+  - Snapshot keys include the seq, so they are never reused, and archiving runs under the
+    doc's advisory lock. We do **not** rely on `PutMode::Create`: some S3-compatible stores ignore
+    `If-None-Match: *` and overwrite (Garage v2.3 did, in testing). The startup probe detects
+    this and logs a warning. GCS enforces it, so `put_if_absent` stays as a second line of defence.
+- **History (G5):** The same snapshot write can run periodically for hot docs (for example
+  hourly when the doc has changed). Old snapshots are pruned by a retention policy.
+- **Load:** latest hot snapshot, or the cold snapshot when `tier = 'cold'`, plus `doc_updates`
+  with `seq > base_seq`. A cold doc that receives a write becomes hot again: new updates go to
+  PG as usual. The cold snapshot stays the base until the next compaction writes a hot snapshot.
+
+### 3.6 Memory eviction
+
+When a doc has had no connections and no writes for `IDLE_EVICT`
+(for example 60s), the actor exits. Nothing needs flushing, because every update is already in PG.
+
+---
+
+## 4. Postgres schema (first cut)
+
+```sql
+create table docs (
+  id            text primary key,           -- caller-supplied or generated
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now(),
+  tier          text not null default 'hot', -- 'hot' | 'cold'
+  next_seq      bigint not null default 1,    -- allocator (see note)
+  cold_seq      bigint,                       -- seq covered by latest cold snapshot
+  metadata      jsonb not null default '{}'
+);
+
+create table doc_updates (
+  doc_id   text   not null references docs(id) on delete cascade,
+  seq      bigint not null,
+  payload  bytea  not null,      -- yjs v1 update
+  origin   text,                  -- optional client/connection id for audit
+  created_at timestamptz not null default now(),
+  primary key (doc_id, seq)
+);
+
+create table doc_snapshots (
+  doc_id   text   not null references docs(id) on delete cascade,
+  seq      bigint not null,      -- covers all updates <= seq
+  state    bytea  not null,      -- encode_state_as_update_v1
+  state_vector bytea not null,
+  created_at timestamptz not null default now(),
+  primary key (doc_id, seq)
+);
+```
+
+Seq allocation: `UPDATE docs SET next_seq = next_seq + $n ... RETURNING` inside the
+group-commit transaction. This serializes writers on the docs row, which is fine at one flush
+every few ms per doc. A global `bigserial` would avoid that, but it leaves gaps, which are
+acceptable but make the "fetch seq > x" logic a little subtler. **Recommend a per-doc counter.**
+
+Migrations: `sqlx migrate`, embedded with `sqlx::migrate!()` and run at startup (behind a flag).
+
+---
+
+## 5. Configuration (env)
+
+The object store is built with `object_store` builders from env vars, not hand-rolled clients.
+
+| Var | Example | Notes |
+|---|---|---|
+| `DATABASE_URL` | `postgres://…` | already in `.envrc` |
+| `CRDT_STORE_BACKEND` | `gcs` \| `s3` \| `fs` \| `memory` | selects the builder (azure later if needed) |
+| `CRDT_STORE_BUCKET` | `my-docs` | bucket or container; for `fs`, the root dir |
+| `CRDT_STORE_ENDPOINT` | `http://localhost:9000` | optional endpoint override (S3-compatible stores, fake GCS) |
+| `CRDT_STORE_LOCATION` | `prod/docs` | folder path (key prefix) inside the bucket; may be empty |
+| (backend creds) | `GOOGLE_SERVICE_ACCOUNT`, `AWS_*`, … | passed through to `*Builder::from_env()` |
+| `CRDT_STORE_AUTH_KEY` | base64 | signing key for tokens |
+| `CRDT_STORE_LISTEN` | `0.0.0.0:8080` | |
+| tuning | `FLUSH_INTERVAL_MS`, `COMPACT_MAX_ROWS`, `ARCHIVE_AFTER`, `IDLE_EVICT` | |
+
+Config is parsed once into a typed `Config` struct (`envy` or `clap` with `env`). Startup fails
+fast on invalid config and runs a `check_store` probe (write, then read, then delete a sentinel
+object).
+
+---
+
+## 6. API surface (v1)
+
+HTTP endpoints need the server token (backend → server) unless noted otherwise.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/docs` | create a doc (optional id, metadata) |
+| `POST` | `/v1/docs/:id/token` | mint a client token `{doc, perm: read\|write, exp}` |
+| `GET` | `/v1/docs/:id/state` | full state as a v1 update (`?sv=` for a diff) |
+| `POST` | `/v1/docs/:id/updates` | apply a v1 update (durable before 200) |
+| `GET` | `/v1/docs/:id/snapshots` | list history (G5) |
+| `GET` | `/v1/docs/:id/snapshots/:seq` | fetch a historical snapshot |
+| `DELETE` | `/v1/docs/:id` | delete hot and cold data |
+| `GET` | `/v1/ws/:id?token=` | WebSocket sync, authenticated with the client token |
+| `GET` | `/healthz`, `/readyz` | liveness, and readiness (PG + store reachable) |
+
+Tokens: Ed25519- or HMAC-signed compact tokens (biscuit is overkill; a JWT-like format via
+`jsonwebtoken` or a tiny custom format). Read-only tokens have their write messages rejected
+at the actor.
+
+---
+
+## 7. Repository layout
+
+Convert to a Cargo workspace plus a pnpm workspace:
+
+```
+crates/
+  crdt-store-core/     # storage traits, PG repo, object store, compaction, protocol, tokens
+  crdt-store-server/   # axum bin: config, routes, DocRegistry/DocActor, workers
+  crdt-store-client/   # rust: HTTP sdk (reqwest) + optional yrs sync client (tokio-tungstenite)
+packages/
+  sdk/                 # @crdt-store/sdk: server-side TS (create doc, mint token, get/apply)
+  client/              # @crdt-store/client: browser provider (y-protocols + ack ext + token refresh)
+migrations/
+docs/
+```
+
+Key crates: `yrs 0.28`, `axum 0.8`, `tokio`, `sqlx 0.9 (postgres, runtime-tokio, macros)`,
+`object_store 0.14 (gcp, aws, azure)`, `tracing`, `thiserror`/`anyhow`.
+
+On `yrs-axum` / `yrs-warp`: their broadcast groups apply updates before any persistence hook
+runs, which breaks G1. We implement the small amount of y-protocols handling ourselves, using
+`yrs::sync` types for encoding.
+
+---
+
+## 8. Phases
+
+| # | Deliverable | Exit criteria |
+|---|---|---|
+| **0** | Workspace skeleton, config, migrations, object store adapter; PG via existing `DATABASE_URL`, GCS bucket `crdt-store-prod` | `cargo test` is green against local PG; ignored object-store test passes against GCS |
+| **1** | Core storage: PG repo (append, load, compact), object store adapter, load path | Property test: random update streams + compaction + archive/load produce the same doc state |
+| **2** | Server: DocActor with group commit, WS sync, REST, tokens | Two `y-websocket` browser clients converge; **crash test**: kill -9 under load, then every acked update is present |
+| **3** | Archiver + history snapshots, idle eviction | Cold doc round-trips through GCS (in-memory store in regular tests) |
+| **4** | TS sdk + client, Rust client | E2E tests in CI; example app |
+| **5** | Ops: metrics (Prometheus), structured logs, graceful shutdown, limits/backpressure | Load test numbers documented |
+
+Phases 1–2 are the core. Everything after that is incremental.
+
+---
+
+## 9. Decisions (2026-12-07)
+
+1. `CRDT_STORE_LOCATION` is a folder path (key prefix) inside the bucket. The service never
+   creates buckets.
+2. v1 runs as a single server. Cross-node fanout (§3.3) is deferred; advisory-lock compaction
+   stays, since it costs nothing.
+3. The API is our own; no compatibility with other Yjs servers.
+4. Auth uses only tokens issued by this service (server token + minted client tokens).
+5. Local dev: Postgres via the existing `DATABASE_URL` (no docker). Object storage is GCS from the
+   start (`gs://crdt-store-prod/prod`); regular tests use the in-memory store, and the ignored
+   `object_store` test hits the real bucket. No local S3 emulator.
+
+## 10. Open questions
+
+1. **Doc IDs**: caller-supplied or server-generated only? Recommendation: allow both.
+2. **Client-side encryption** of the offline IndexedDB cache: in scope?

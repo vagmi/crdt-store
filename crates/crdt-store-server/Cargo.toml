@@ -1,0 +1,17 @@
+[package]
+name = "crdt-store-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+crdt-store-core = { version = "0.1.0", path = "../crdt-store-core" }
+sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+
+[lints]
+workspace = true
