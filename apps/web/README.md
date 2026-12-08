@@ -27,6 +27,14 @@ delete documents, and edit them together in a LexKit rich-text editor.
 - **Formatting**: no fixed toolbar. Select text for a floating toolbar (bold, italic, link,
   title, subtitle, quote), or type Markdown shortcuts: `# ` title, `## ` subtitle, `> `
   quote, `- ` / `1. ` lists, `**bold**`, `*italic*`, `[text](url)`.
+- **Lists**: Tab nests a list item one level deeper (up to 6), Shift+Tab lifts it back
+  out, for bulleted and numbered lists. Bullets go disc → circle → square, numbers
+  1 → a → i. Outside lists Tab keeps its usual meaning.
+- **"+" inserter**: on an empty line a "+" appears in the margin, for a table, a bulleted
+  or numbered list, or a quote.
+- **Tables**: inserted with a header row; Tab / Shift+Tab move between cells. With the
+  caret in a table a small bar above it adds a row or column, removes the current one, or
+  deletes the table. Tables and nested lists also render in version previews.
 - **Links**: the toolbar's link button opens a URL field (Enter applies, Esc cancels);
   `example.com` becomes `https://example.com/`, an email becomes `mailto:`. Pasting a URL
   onto selected text links it. With the caret in a link, a popover shows the URL (opens in

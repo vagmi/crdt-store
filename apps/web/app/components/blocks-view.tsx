@@ -50,13 +50,26 @@ function BlockView({ block }: { block: Block }) {
       );
     case "list":
       return block.tag === "ol" ? <ol>{kids}</ol> : <ul>{kids}</ul>;
-    case "listitem":
+    case "listitem": {
+      // Lexical wraps a nested list in an item of its own; that wrapper has no marker.
+      const wrapper = block.inlines.length === 0 && block.children.length > 0 && block.children.every((c) => c.type === "list");
       return (
-        <li>
+        <li className={wrapper ? "lexkit-list-nested-item" : undefined}>
           <Inline block={block} />
           {kids}
         </li>
       );
+    }
+    case "table":
+      return (
+        <table>
+          <tbody>{kids}</tbody>
+        </table>
+      );
+    case "tablerow":
+      return <tr>{kids}</tr>;
+    case "tablecell":
+      return block.header ? <th>{kids}</th> : <td>{kids}</td>;
     default:
       return (
         <p>

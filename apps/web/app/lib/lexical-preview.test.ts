@@ -45,3 +45,63 @@ describe("lexicalBlocksFromUpdate", () => {
     expect(p!.inlines.find(isLinkInline)?.link).toBe("javascript:alert(1)");
   });
 });
+
+/** Adds an element (embedded XmlText) at the end of `parent`. */
+function el(parent: Y.XmlText, attrs: Record<string, unknown>, fill?: (x: Y.XmlText) => void) {
+  const x = new Y.XmlText();
+  parent.insertEmbed(parent.length, x);
+  for (const [k, v] of Object.entries(attrs)) x.setAttribute(k, v as string);
+  fill?.(x);
+  return x;
+}
+const text = (x: Y.XmlText, s: string) => {
+  x.insertEmbed(x.length, new Y.Map(Object.entries({ __type: "text", __format: 0 })));
+  x.insert(x.length, s);
+};
+
+describe("lexicalBlocksFromUpdate structures", () => {
+  it("reads nested lists", () => {
+    const doc = new Y.Doc();
+    doc.transact(() => {
+      const root = doc.get("root", Y.XmlText);
+      el(root, { __type: "list", __tag: "ul" }, (ul) => {
+        el(ul, { __type: "listitem" }, (li) => text(li, "one"));
+        el(ul, { __type: "listitem" }, (wrapper) =>
+          el(wrapper, { __type: "list", __tag: "ul" }, (inner) =>
+            el(inner, { __type: "listitem" }, (li) => text(li, "two")),
+          ),
+        );
+      });
+    });
+    const [ul] = lexicalBlocksFromUpdate(Y.encodeStateAsUpdate(doc));
+    expect(ul!.children.map((c) => c.type)).toEqual(["listitem", "listitem"]);
+    const wrapper = ul!.children[1]!;
+    expect(wrapper.inlines).toEqual([]);
+    expect(wrapper.children[0]!.type).toBe("list");
+    expect(wrapper.children[0]!.children[0]!.inlines).toEqual([{ text: "two" }]);
+  });
+
+  it("reads tables with header cells", () => {
+    const doc = new Y.Doc();
+    doc.transact(() => {
+      const root = doc.get("root", Y.XmlText);
+      el(root, { __type: "table" }, (table) => {
+        for (const [header, cells] of [[1, ["Name", "Role"]], [0, ["Ada", "Engineer"]]] as const) {
+          el(table, { __type: "tablerow" }, (row) => {
+            for (const c of cells) {
+              el(row, { __type: "tablecell", __headerState: header }, (cell) =>
+                el(cell, { __type: "paragraph" }, (p) => text(p, c)),
+              );
+            }
+          });
+        }
+      });
+    });
+    const [table] = lexicalBlocksFromUpdate(Y.encodeStateAsUpdate(doc));
+    expect(table!.type).toBe("table");
+    const [head, body] = table!.children;
+    expect(head!.children.map((c) => c.header)).toEqual([true, true]);
+    expect(body!.children.map((c) => c.header)).toEqual([undefined, undefined]);
+    expect(body!.children[1]!.children[0]!.inlines).toEqual([{ text: "Engineer" }]);
+  });
+});

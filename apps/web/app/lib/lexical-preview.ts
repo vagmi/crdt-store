@@ -26,8 +26,10 @@ export interface LinkInline {
 export type Inline = Span | LinkInline;
 
 export interface Block {
-  type: string; // "paragraph" | "heading" | "quote" | "list" | "listitem" | other
+  type: string; // "paragraph" | "heading" | "quote" | "list" | "listitem" | "table" | "tablerow" | "tablecell" | other
   tag?: string; // "h1".."h6" for headings, "ul" | "ol" for lists
+  /** Table cells: part of a header row or column. */
+  header?: boolean;
   /** Text and inline elements, in order. */
   inlines: Inline[];
   /** Nested blocks (list items, nested lists). */
@@ -90,6 +92,8 @@ function readBlock(el: Y.XmlText): Block {
     inlines: [],
     children: [],
   };
+  const headerState = el.getAttribute("__headerState");
+  if (typeof headerState === "number" && headerState !== 0) block.header = true;
   walk(
     el,
     (span) => block.inlines.push(span),

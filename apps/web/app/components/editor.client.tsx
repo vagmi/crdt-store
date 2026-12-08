@@ -8,8 +8,20 @@ import {
   linkExtension,
   listExtension,
   richTextExtension,
+  tableExtension,
   type CollaborationProvider,
 } from "@lexkit/editor";
+import { $getListDepth, $isListItemNode, $isListNode } from "@lexical/list";
+import {
+  $deleteTableColumnAtSelection,
+  $deleteTableRowAtSelection,
+  $insertTableColumnAtSelection,
+  $insertTableRowAtSelection,
+  $isTableCellNode,
+  $isTableNode,
+  INSERT_TABLE_COMMAND,
+  type TableNode,
+} from "@lexical/table";
 import { $isLinkNode, $toggleLink, type LinkNode } from "@lexical/link";
 import {
   BOLD_ITALIC_STAR,
@@ -28,10 +40,16 @@ import { $isHeadingNode, $isQuoteNode } from "@lexical/rich-text";
 import { $findMatchingParent } from "@lexical/utils";
 import {
   $createParagraphNode,
+  $getNodeByKey,
   $getRoot,
   $getSelection,
+  $isParagraphNode,
   $isRangeSelection,
   $setSelection,
+  COMMAND_PRIORITY_EDITOR,
+  INDENT_CONTENT_COMMAND,
+  KEY_TAB_COMMAND,
+  OUTDENT_CONTENT_COMMAND,
   type BaseSelection,
   type LexicalEditor,
   type LexicalNode,
@@ -74,6 +92,8 @@ function makeExtensions(opts: {
     }),
     listExtension,
     blockFormatExtension,
+    // Our own table tools replace LexKit's context menu (which needs its own extension).
+    tableExtension.configure({ enableContextMenu: false }),
     // No historyExtension: with collaboration, undo/redo comes from the Yjs undo manager.
     collaborationExtension.configure({
       id: opts.docId,
@@ -147,6 +167,9 @@ export default function Editor({ docId, serverUrl, initialToken }: Props) {
         <Provider extensions={extensions}>
           <ZenTyping />
           <BlockStats />
+          <ListTabIndent />
+          <BlockInserter />
+          <TableTools />
           <SelectionToolbar />
           <LinkPopover />
           <OpenLinksOnModClick />
@@ -660,6 +683,232 @@ function BlockStats() {
       <div>{plural(stat.words, "word")}</div>
       <div>{plural(stat.chars, "character")}</div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------
+// Lists: Tab nests a list item one level deeper, Shift+Tab lifts it back out.
+
+const MAX_LIST_DEPTH = 6;
+
+function ListTabIndent() {
+  const { editor } = useEditor();
+  useEffect(() => {
+    if (!editor) return;
+    return editor.registerCommand(
+      KEY_TAB_COMMAND,
+      (event) => {
+        const sel = $getSelection();
+        if (!$isRangeSelection(sel)) return false;
+        const item = $findMatchingParent(sel.anchor.getNode(), $isListItemNode);
+        // Outside lists Tab keeps its usual meaning (moving focus, or cells in a table).
+        if (!item || $findMatchingParent(item, $isTableCellNode)) return false;
+        event.preventDefault();
+        const list = item.getParent();
+        if (!event.shiftKey && $isListNode(list) && $getListDepth(list) >= MAX_LIST_DEPTH) return true;
+        editor.dispatchCommand(event.shiftKey ? OUTDENT_CONTENT_COMMAND : INDENT_CONTENT_COMMAND, undefined);
+        return true;
+      },
+      COMMAND_PRIORITY_EDITOR,
+    );
+  }, [editor]);
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------
+// "+" beside an empty line: insert a table, a list or a quote (like Medium's inserter).
+
+function BlockInserter() {
+  const { editor, commands } = useEditor();
+  const [top, setTop] = useState<number | null>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!editor) return;
+    const update = () => {
+      const pos = editor.getEditorState().read(() => {
+        const sel = $getSelection();
+        if (!$isRangeSelection(sel) || !sel.isCollapsed()) return null;
+        const node = sel.anchor.getNode();
+        const block = node.getKey() === "root" ? null : node.getTopLevelElement();
+        // Table cells count as roots for getTopLevelElement; only real top-level lines count.
+        if (
+          !block ||
+          !$isParagraphNode(block) ||
+          block.getParent()?.getKey() !== "root" ||
+          block.getTextContentSize() > 0
+        ) {
+          return null;
+        }
+        const el = editor.getElementByKey(block.getKey());
+        const article = el?.closest("article");
+        if (!el || !article) return null;
+        return el.getBoundingClientRect().top - article.getBoundingClientRect().top;
+      });
+      setTop(pos);
+      if (pos === null) setOpen(false);
+    };
+    const unregister = editor.registerUpdateListener(() => requestAnimationFrame(update));
+    document.addEventListener("selectionchange", update);
+    return () => {
+      unregister();
+      document.removeEventListener("selectionchange", update);
+    };
+  }, [editor]);
+
+  if (top === null || !editor) return null;
+
+  const choose = (action: () => void) => {
+    setOpen(false);
+    action();
+    editor.focus();
+  };
+  const item = "flex w-full items-center gap-3 rounded-md px-3 py-1.5 text-left text-sm hover:bg-paper-sunken";
+
+  return (
+    <div
+      className="zen-chrome absolute -left-6 z-10 flex items-start gap-2 md:-left-10"
+      style={{ top: top + 6 }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button
+        type="button"
+        aria-label="Insert"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className={`flex h-7 w-7 items-center justify-center rounded-full border border-line text-faint transition-transform hover:border-ink hover:text-ink ${
+          open ? "rotate-45" : ""
+        }`}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      </button>
+      {open && (
+        <div role="menu" aria-label="Insert" className="w-44 rounded-lg border border-line bg-paper-raised p-1 font-sans shadow-lg shadow-black/5">
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            onClick={() => choose(() => insertTableOnEmptyLine(editor))}
+          >
+            Table
+          </button>
+          <button type="button" role="menuitem" className={item} onClick={() => choose(() => commands.toggleUnorderedList())}>
+            Bulleted list
+          </button>
+          <button type="button" role="menuitem" className={item} onClick={() => choose(() => commands.toggleOrderedList())}>
+            Numbered list
+          </button>
+          <button type="button" role="menuitem" className={item} onClick={() => choose(() => commands.toggleQuote())}>
+            Quote
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Inserts a 3×3 table with a header row. Lexical inserts tables after the current block, so
+ * when that block is the empty line the "+" sat on, remove it: the table takes its place.
+ */
+function insertTableOnEmptyLine(editor: LexicalEditor) {
+  const emptyLine = editor.getEditorState().read(() => {
+    const sel = $getSelection();
+    const block = $isRangeSelection(sel) ? sel.anchor.getNode().getTopLevelElement() : null;
+    return block && $isParagraphNode(block) && block.getTextContentSize() === 0 ? block.getKey() : null;
+  });
+  editor.dispatchCommand(INSERT_TABLE_COMMAND, {
+    rows: "3",
+    columns: "3",
+    includeHeaders: { rows: true, columns: false },
+  });
+  if (!emptyLine) return;
+  editor.update(() => {
+    const line = $getNodeByKey(emptyLine);
+    if ($isParagraphNode(line) && line.getTextContentSize() === 0 && $isTableNode(line.getNextSibling())) {
+      line.remove();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------------------
+// Table tools: with the caret in a table, a small bar above it adds and removes rows and
+// columns. (Tab and Shift+Tab move between cells; that comes from Lexical's table plugin.)
+
+function selectionTable(): TableNode | null {
+  const sel = $getSelection();
+  if (!sel) return null;
+  const nodes = sel.getNodes();
+  const first = nodes[0];
+  if (!first) return null;
+  return ($isTableNode(first) ? first : $findMatchingParent(first, $isTableNode)) as TableNode | null;
+}
+
+function TableTools() {
+  const { editor } = useEditor();
+  const [rect, setRect] = useState<DOMRect | null>(null);
+
+  useEffect(() => {
+    if (!editor) return;
+    const update = () => {
+      const key = editor.getEditorState().read(() => selectionTable()?.getKey() ?? null);
+      const el = key && editor.getElementByKey(key);
+      setRect(el ? el.getBoundingClientRect() : null);
+    };
+    const unregister = editor.registerUpdateListener(() => requestAnimationFrame(update));
+    document.addEventListener("selectionchange", update);
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      unregister();
+      document.removeEventListener("selectionchange", update);
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [editor]);
+
+  if (!rect || !editor) return null;
+
+  const run = (fn: () => void) => editor.update(fn);
+  const deleteTable = () =>
+    run(() => {
+      const table = selectionTable();
+      if (!table) return;
+      const paragraph = $createParagraphNode();
+      table.replace(paragraph);
+      paragraph.select();
+    });
+  const btn = "rounded px-2 py-1 hover:bg-paper-sunken hover:text-ink";
+
+  return createPortal(
+    <div
+      role="toolbar"
+      aria-label="Table"
+      className="zen-chrome fixed z-40 flex items-center gap-0.5 rounded-lg border border-line bg-paper-raised px-1 py-0.5 font-sans text-xs text-muted shadow-sm"
+      style={{ top: rect.top - 36, left: rect.left }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button type="button" className={btn} onClick={() => run(() => $insertTableRowAtSelection(true))}>
+        + Row
+      </button>
+      <button type="button" className={btn} onClick={() => run(() => $insertTableColumnAtSelection(true))}>
+        + Column
+      </button>
+      <span className="mx-1 h-4 w-px bg-line" />
+      <button type="button" className={btn} onClick={() => run(() => $deleteTableRowAtSelection())}>
+        − Row
+      </button>
+      <button type="button" className={btn} onClick={() => run(() => $deleteTableColumnAtSelection())}>
+        − Column
+      </button>
+      <span className="mx-1 h-4 w-px bg-line" />
+      <button type="button" className={`${btn} hover:text-red-600 dark:hover:text-red-400`} onClick={deleteTable}>
+        Delete table
+      </button>
+    </div>,
+    document.body,
   );
 }
 

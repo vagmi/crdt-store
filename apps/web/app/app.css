@@ -147,6 +147,54 @@ html[data-typing] .zen-chrome {
   color: var(--faint);
 }
 
+/* Nested lists. Lexical wraps a nested list in its own <li>, which must not show a marker. */
+.editor-content li > ul,
+.editor-content li > ol {
+  margin-top: 0.4em;
+}
+.editor-content .lexkit-list-nested-item,
+.editor-content li:has(> ul:only-child),
+.editor-content li:has(> ol:only-child) {
+  list-style: none;
+}
+.editor-content ul ul { list-style: circle; }
+.editor-content ul ul ul { list-style: square; }
+.editor-content ol ol { list-style: lower-alpha; }
+.editor-content ol ol ol { list-style: lower-roman; }
+
+/* Tables. */
+.editor-content table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 0.85em;
+  line-height: 1.5;
+}
+.editor-content td,
+.editor-content th {
+  border: 1px solid var(--line);
+  padding: 0.45rem 0.7rem;
+  vertical-align: top;
+  text-align: left;
+  min-width: 4rem;
+}
+.editor-content th,
+.editor-content .lexkit-table-cell-header {
+  background: var(--paper-sunken);
+  font-weight: 700;
+}
+.editor-content td > * + *,
+.editor-content th > * + * {
+  margin-top: 0.5em;
+}
+/* Lexical marks cells in a multi-cell selection. */
+.editor-content [data-selected],
+.editor-content .lexkit-table-cell-selected,
+.editor-content td.selected,
+.editor-content th.selected {
+  background: var(--selection);
+}
+
 .editor-content strong,
 .editor-content b,
 .editor-content .lexkit-text-bold {
