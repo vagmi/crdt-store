@@ -1,0 +1,51 @@
+# @crdt-store/web
+
+A React Router (framework mode) app that drives the crdt-store server: list, create and
+delete documents, and edit them together in a LexKit rich-text editor.
+
+- Loaders and actions use `@crdt-store/sdk` with the **server token**, which never leaves
+  the app's server (`app/lib/crdt-store.server.ts`).
+- The browser gets a short-lived per-document token from the loader and connects with
+  `@crdt-store/client`'s `CrdtStoreProvider`. On reconnect it fetches a fresh token from
+  `/d/:docId/token`.
+- There are no user accounts: anyone who can reach the app can edit any document.
+
+## Run it
+
+Both need the same server token. For example, add to `.envrc`:
+
+```sh
+export CRDT_STORE_SERVER_TOKEN=$(openssl rand -hex 24)   # or a fixed value
+export CRDT_STORE_URL=http://127.0.0.1:8080
+```
+
+```sh
+# terminal 1: the crdt-store server (uses DATABASE_URL and CRDT_STORE_* storage settings)
+CRDT_STORE_LISTEN=127.0.0.1:8080 cargo run -p crdt-store-server
+
+# terminal 2: this app
+pnpm --filter @crdt-store/web dev        # http://localhost:5173
+```
+
+`CRDT_STORE_PUBLIC_URL` overrides the server URL handed to browsers, if they reach the
+server at a different address than this app does.
+
+## End-to-end test
+
+With both running:
+
+```sh
+pnpm --filter @crdt-store/web exec playwright install chromium   # once
+pnpm --filter @crdt-store/web e2e
+```
+
+## LexKit 0.1.0 workarounds (`app/components/editor.client.tsx`)
+
+- **`<LexicalCollaboration>` wrapper**: Lexical 0.54's `CollaborationPlugin` needs this
+  context provider; LexKit 0.1.0 does not add it.
+- **`BootstrapEmptyDoc`**: LexKit's `Provider` does not pass `editorState: null` to Lexical,
+  so Lexical never bootstraps an empty shared document and the first edits are silently not
+  synced. The component seeds an empty doc with one paragraph after the first sync.
+- **Presence from the provider**: LexKit's `useCollaborators` does not update with this
+  setup, so the presence chips read the provider's awareness directly.
+- No `historyExtension`: with collaboration, undo/redo comes from the Yjs undo manager.

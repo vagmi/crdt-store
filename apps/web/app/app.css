@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+}
+
+html,
+body {
+  @apply bg-white text-gray-900 dark:bg-gray-950 dark:text-gray-100;
+
+  @media (prefers-color-scheme: dark) {
+    color-scheme: dark;
+  }
+}
+
+/* Tailwind's reset strips block styles; restore them inside the editor. */
+.editor-content h1 { @apply mb-2 mt-4 text-2xl font-semibold; }
+.editor-content h2 { @apply mb-2 mt-3 text-xl font-semibold; }
+.editor-content p { @apply my-1 leading-relaxed; }
+.editor-content ul { @apply my-1 list-disc pl-6; }
+.editor-content ol { @apply my-1 list-decimal pl-6; }
+.editor-content blockquote { @apply my-2 border-l-4 border-gray-300 pl-3 text-gray-600 dark:border-gray-700 dark:text-gray-400; }

@@ -104,6 +104,17 @@ pub enum UpdatesSince {
     Compacted,
 }
 
+/// Summary row for listings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocInfo {
+    pub id: DocId,
+    pub tier: Tier,
+    /// Highest seq assigned (0 if never written).
+    pub last_seq: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DocStore {
     pool: PgPool,
@@ -157,6 +168,25 @@ impl DocStore {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    pub async fn info(&self, id: &DocId) -> Result<DocInfo> {
+        let row: Option<InfoRow> = sqlx::query_as(INFO_SELECT_BY_ID)
+            .bind(id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.ok_or_else(|| StoreError::NotFound(id.clone()))?
+            .try_into()
+    }
+
+    /// Docs ordered by id, starting after `after`. At most `limit` (capped at 1000).
+    pub async fn list(&self, after: Option<&DocId>, limit: u32) -> Result<Vec<DocInfo>> {
+        let rows: Vec<InfoRow> = sqlx::query_as(INFO_SELECT_PAGE)
+            .bind(after.map(DocId::as_str).unwrap_or(""))
+            .bind(i64::from(limit.min(1000)))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     /// Deletes a doc and all its data. Returns false if it did not exist.
@@ -408,6 +438,36 @@ impl DocStore {
                 from_cold: false,
             }),
         }
+    }
+}
+
+type InfoRow = (String, String, i64, i64, i64);
+
+const INFO_SELECT_BY_ID: &str = "select id, tier, next_seq - 1,
+    (extract(epoch from created_at) * 1000)::bigint,
+    (extract(epoch from updated_at) * 1000)::bigint
+    from docs where id = $1";
+const INFO_SELECT_PAGE: &str = "select id, tier, next_seq - 1,
+    (extract(epoch from created_at) * 1000)::bigint,
+    (extract(epoch from updated_at) * 1000)::bigint
+    from docs where id > $1 order by id limit $2";
+
+impl TryFrom<InfoRow> for DocInfo {
+    type Error = StoreError;
+    fn try_from((id, tier, last_seq, created, updated): InfoRow) -> Result<Self> {
+        // Ids are validated on the way in; a bad one here means the table was edited by hand.
+        let id = DocId::new(id).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        Ok(DocInfo {
+            id,
+            tier: if tier == "cold" {
+                Tier::Cold
+            } else {
+                Tier::Hot
+            },
+            last_seq,
+            created_at_ms: created,
+            updated_at_ms: updated,
+        })
     }
 }
 

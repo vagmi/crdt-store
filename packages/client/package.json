@@ -1,0 +1,40 @@
+{
+  "name": "@crdt-store/client",
+  "version": "0.1.0",
+  "description": "Browser provider that syncs a Y.Doc with a crdt-store server",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "lib0": "^0.2.120",
+    "y-protocols": "^1.0.7"
+  },
+  "peerDependencies": {
+    "yjs": "^13.6.0"
+  },
+  "devDependencies": {
+    "@crdt-store/sdk": "workspace:*",
+    "@types/node": "^24",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "yjs": "^13.6.33"
+  }
+}

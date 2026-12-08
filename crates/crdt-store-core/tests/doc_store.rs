@@ -565,3 +565,38 @@ fn stuck_pending_updates_are_integrated() {
         println!("yrs no longer leaves this update pending; the workaround may be removable");
     }
 }
+
+#[sqlx::test(migrator = "crdt_store_core::db::MIGRATOR")]
+async fn info_and_list(pool: PgPool) {
+    let store = store(pool);
+    for name in ["b", "a", "c"] {
+        store.create(Some(id(name))).await.unwrap();
+    }
+    store
+        .append(
+            &id("b"),
+            &[Client::new(1).edit(&mut StdRng::seed_from_u64(1))],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let b = store.info(&id("b")).await.unwrap();
+    assert_eq!((b.tier, b.last_seq), (Tier::Hot, 1));
+    assert!(b.updated_at_ms >= b.created_at_ms && b.created_at_ms > 0);
+    assert!(matches!(
+        store.info(&id("zz")).await,
+        Err(StoreError::NotFound(_))
+    ));
+
+    let page = store.list(None, 2).await.unwrap();
+    assert_eq!(
+        page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let rest = store.list(Some(&page[1].id), 10).await.unwrap();
+    assert_eq!(
+        rest.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["c"]
+    );
+}

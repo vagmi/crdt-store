@@ -1,0 +1,17 @@
+{
+  "name": "crdt-store-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.15.5",
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:web": "pnpm --filter @crdt-store/web dev",
+    "e2e": "pnpm --filter @crdt-store/web e2e"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

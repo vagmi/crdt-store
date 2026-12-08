@@ -1,6 +1,6 @@
 # crdt-store — Architecture & Plan
 
-Status: draft, 2026-12-07. Phases 0 and 1 done. `migrations/` holds the live schema;
+Status: draft, 2026-12-07. Phases 0–2 done, phase 4 (TS packages + demo app) mostly done. `migrations/` holds the live schema;
 `crates/crdt-store-core/src/doc_store.rs` documents the storage invariants.
 
 A Rust service that stores and syncs Yjs (yrs) documents. Postgres is the hot store and
@@ -85,12 +85,21 @@ contains committed data, so a read can never show state that might be lost.
 ### 3.2 Ack extension (optional for clients)
 
 The y-protocols message type namespace is open. We add one server→client message:
-`MSG_PERSISTED = 100`, which carries the client's last persisted local clock (or a seq).
+`MSG_PERSISTED = 100`, framed like yrs custom messages (`[100, varbuf(varuint n)]`). `n` is
+cumulative per connection: "the first `n` write messages you sent on this connection are
+durable". A write message is any sync step 2 or update, including empty ones (so read-only
+clients, whose handshake step 2 is empty, settle too). The counter resets with each
+connection; unacked writes are resent by the next handshake's step 2.
 
 - Stock `y-websocket` clients ignore unknown types, so they still work. They get G1 implicitly,
   because peers only see committed data, but they cannot tell when their own edit is saved.
-- `@crdt-store/client` uses the ack to show "saved" status and to refuse to drop local state
-  until the server has acked it.
+- `@crdt-store/client` uses the ack for its `saved` state: true exactly when every local
+  change has been acked (edits made offline count as unsaved until the reconnect handshake
+  that carries them is acked).
+
+Presence (awareness) is relayed without persistence. The server keeps its own small presence
+map (`presence.rs`) because `yrs::sync::Awareness` is not `Send`; it applies y-protocols'
+clock rules and announces a connection's clients as removed (clock + 1) when it closes.
 
 ### 3.3 Cross-node fanout (G3)
 
@@ -242,19 +251,21 @@ HTTP endpoints need the server token (backend → server) unless noted otherwise
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/docs` | create a doc (optional id, metadata) |
-| `POST` | `/v1/docs/:id/token` | mint a client token `{doc, perm: read\|write, exp}` |
+| `POST` | `/v1/docs` | create a doc (`{"id"?}`) |
+| `GET` | `/v1/docs` | list (`?after=&limit=`), ordered by id |
+| `GET` | `/v1/docs/:id` | info: tier, last_seq, created/updated (server or client token) |
+| `POST` | `/v1/docs/:id/token` | mint a client token (`{"perm"?, "ttl_secs"?}`; default write, 1h, max 24h) |
 | `GET` | `/v1/docs/:id/state` | full state as a v1 update (`?sv=` for a diff) |
-| `POST` | `/v1/docs/:id/updates` | apply a v1 update (durable before 200) |
-| `GET` | `/v1/docs/:id/snapshots` | list history (G5) |
-| `GET` | `/v1/docs/:id/snapshots/:seq` | fetch a historical snapshot |
-| `DELETE` | `/v1/docs/:id` | delete hot and cold data |
-| `GET` | `/v1/ws/:id?token=` | WebSocket sync, authenticated with the client token |
+| `POST` | `/v1/docs/:id/updates` | apply a v1 update; 204 once durable (goes through the doc actor, so live clients see it) |
+| `GET` | `/v1/docs/:id/snapshots` | list history (G5) — *phase 3, not built* |
+| `GET` | `/v1/docs/:id/snapshots/:seq` | fetch a historical snapshot — *phase 3, not built* |
+| `DELETE` | `/v1/docs/:id` | disconnect everyone, delete hot and cold data |
+| `GET` | `/v1/docs/:id/ws?token=` | WebSocket sync. Auth checked before the upgrade; close codes 4400 policy, 4404 no such doc, 4503 unavailable |
 | `GET` | `/healthz`, `/readyz` | liveness, and readiness (PG + store reachable) |
 
-Tokens: Ed25519- or HMAC-signed compact tokens (biscuit is overkill; a JWT-like format via
-`jsonwebtoken` or a tiny custom format). Read-only tokens have their write messages rejected
-at the actor.
+Tokens (`auth.rs`): `v1.<base64url(json {doc, perm, exp})>.<base64url(hmac-sha256)>`. The
+signing key is derived from `CRDT_STORE_SERVER_TOKEN`, so rotating it revokes all client
+tokens. A read-only connection that sends a non-empty update is closed (4400).
 
 ---
 
@@ -264,12 +275,15 @@ Convert to a Cargo workspace plus a pnpm workspace:
 
 ```
 crates/
-  crdt-store-core/     # storage traits, PG repo, object store, compaction, protocol, tokens
-  crdt-store-server/   # axum bin: config, routes, DocRegistry/DocActor, workers
-  crdt-store-client/   # rust: HTTP sdk (reqwest) + optional yrs sync client (tokio-tungstenite)
+  crdt-store-core/     # DocStore (PG + object store), yjs helpers, config
+  crdt-store-server/   # axum: http, ws, doc_actor, registry, presence, auth
+  crdt-store-client/   # rust: HTTP sdk + yrs sync client — not built yet
 packages/
-  sdk/                 # @crdt-store/sdk: server-side TS (create doc, mint token, get/apply)
-  client/              # @crdt-store/client: browser provider (y-protocols + ack ext + token refresh)
+  sdk/                 # @crdt-store/sdk: server-side TS (docs, tokens, state, updates)
+  client/              # @crdt-store/client: CrdtStoreProvider (Lexical Provider-compatible)
+apps/
+  web/                 # React Router 8 + LexKit demo app, Playwright e2e
+scripts/test-server.ts # vitest global setup: builds and runs the real server
 migrations/
 docs/
 ```
@@ -289,9 +303,9 @@ runs, which breaks G1. We implement the small amount of y-protocols handling our
 |---|---|---|
 | **0** ✅ | Workspace skeleton, config, migrations, object store adapter; PG via existing `DATABASE_URL`, GCS bucket `crdt-store-prod` | `cargo test` is green against local PG; ignored object-store test passes against GCS |
 | **1** ✅ | Core storage: `DocStore` (create, append, load, updates_since, compact, archive, delete) | Done: random-history test (30 seeds, against PG, out-of-order delivery), concurrency test, 1000-seed fold property test, GCS cold round-trip (ignored test) |
-| **2** | Server: DocActor with group commit, WS sync, REST, tokens | Two `y-websocket` browser clients converge; **crash test**: kill -9 under load, then every acked update is present |
-| **3** | Archiver + history snapshots, idle eviction | Cold doc round-trips through GCS (in-memory store in regular tests) |
-| **4** | TS sdk + client, Rust client | E2E tests in CI; example app |
+| **2** ✅ | Server: DocActor with group commit, WS sync, REST, tokens, presence, idle eviction, background compaction | Done: 12 in-process e2e tests (Rust WS clients); **crash test** kills the real binary with SIGKILL mid-stream 3× and every acked edit survives |
+| **3** | Archive scheduler + history snapshots (idle eviction is done, in phase 2) | Cold doc round-trips through GCS (in-memory store in regular tests) |
+| **4** ◐ | TS sdk + client ✅, demo app ✅, Rust client | Done: 6 sdk + 7 provider tests against the real server; Playwright e2e (two browsers, formatting, presence, persistence). Left: Rust client, CI |
 | **5** | Ops: metrics (Prometheus), structured logs, graceful shutdown, limits/backpressure | Load test numbers documented |
 
 Phases 1–2 are the core. Everything after that is incremental.

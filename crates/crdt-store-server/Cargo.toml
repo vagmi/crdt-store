@@ -6,12 +6,31 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
 crdt-store-core = { version = "0.1.0", path = "../crdt-store-core" }
+futures = "0.3.34"
+hmac = "0.13.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio"] }
+thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+yrs = "0.28"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+object_store = "0.14"
+rand = "0.9"
+reqwest = { version = "0.13.5", features = ["json"] }
+sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio", "migrate", "macros"] }
+tokio-tungstenite = "0.30.0"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }

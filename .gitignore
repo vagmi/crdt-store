@@ -1,3 +1,10 @@
 /target
 references/
 .envrc
+node_modules/
+dist/
+.react-router/
+/apps/*/build/
+.env
+test-results/
+playwright-report/

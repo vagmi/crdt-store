@@ -11,5 +11,7 @@ pub mod yjs;
 pub use blob::BlobStore;
 pub use config::{StorageBackend, StorageConfig};
 pub use doc_id::DocId;
-pub use doc_store::{ArchiveOutcome, CompactOutcome, DocState, DocStore, Tier, UpdatesSince};
+pub use doc_store::{
+    ArchiveOutcome, CompactOutcome, DocInfo, DocState, DocStore, Tier, UpdatesSince,
+};
 pub use error::{Result, StoreError};
