@@ -1,67 +1,58 @@
 import { expect, test } from "@playwright/test";
+import { createDoc, deleteDoc, openHistory, saveVersion, settled } from "./helpers";
 
 test("save versions and preview them read-only", async ({ page }) => {
   const id = `e2e-history-${Date.now()}`;
-  await page.goto("/");
-  await page.waitForLoadState("networkidle");
-  await page.getByLabel("Document id").fill(id);
-  await page.getByRole("button", { name: "New document" }).click();
-  await expect(page).toHaveURL(new RegExp(`/d/${id}$`));
-  const status = page.getByTestId("sync-status");
-  await expect(status).toHaveText("Saved");
-  // Lexical hands edits to Yjs asynchronously after the keystrokes, so "Saved" can show
-  // briefly before the last edit was even sent. Let it settle before relying on it.
-  const settled = async () => {
-    await page.waitForTimeout(300);
-    await expect(status).toHaveText("Saved");
-  };
-  await expect(page.getByText("No versions yet.")).toBeVisible();
+  await createDoc(page, id);
+  const history = await openHistory(page);
+  await expect(history.getByText("No versions yet.")).toBeVisible();
+  await page.getByRole("button", { name: "Close panel" }).click();
 
   const editor = page.locator(".editor-content");
   await editor.click();
-  await page.getByRole("button", { name: "H1" }).click();
-  await page.keyboard.type("Draft title");
+  await page.keyboard.type("# Draft title");
   await page.keyboard.press("Enter");
-  await page.keyboard.type("Some ");
-  await page.getByRole("button", { name: "B", exact: true }).click();
-  await page.keyboard.type("bold");
-  await page.getByRole("button", { name: "B", exact: true }).click();
-  await page.keyboard.type(" text");
-  await settled();
+  await page.keyboard.type("Some bold text");
+  // Select "bold" and use the selection toolbar.
+  for (let i = 0; i < " text".length; i++) await page.keyboard.press("ArrowLeft");
+  await page.keyboard.down("Shift");
+  for (let i = 0; i < "bold".length; i++) await page.keyboard.press("ArrowLeft");
+  await page.keyboard.up("Shift");
+  const toolbar = page.getByRole("toolbar", { name: "Formatting" });
+  await toolbar.getByRole("button", { name: "Bold" }).click();
+  await expect(toolbar.getByRole("button", { name: "Bold" })).toHaveAttribute("aria-pressed", "true");
+  await expect(editor.locator("strong, .lexkit-text-bold")).toHaveText("bold");
+  // Collapse the selection and move to the end of the line ("End" does not move the caret
+  // on macOS).
+  for (let i = 0; i <= " text".length; i++) await page.keyboard.press("ArrowRight");
+  await expect(toolbar).toBeHidden();
+  await settled(page);
 
   // The server may also save versions on its own (maintenance), so go by the version
   // number each save reports rather than by counting the list.
-  const history = page.getByRole("region", { name: "Version history" });
-  const saveVersion = async () => {
-    const saved = page.waitForResponse(
-      (r) => r.request().method() === "POST" && r.url().includes(`/d/${id}`),
-    );
-    await history.getByRole("button", { name: "Save version" }).click();
-    await saved;
-    await expect(history.getByRole("button", { name: "Save version" })).toBeEnabled();
-    const text = await history.getByRole("status").innerText();
-    return Number(/Saved version (\d+)/.exec(text)?.[1]);
-  };
-  const first = await saveVersion();
+  await openHistory(page);
+  const first = await saveVersion(page, id);
   expect(first).toBeGreaterThan(0);
-  await expect(history.getByRole("link", { name: `Version ${first}`, exact: true })).toBeVisible();
+  await expect(history.getByRole("link", { name: new RegExp(`^Version ${first}\\b`) })).toBeVisible();
 
   // Saving again without changes does not add a version.
-  expect(await saveVersion()).toBeNaN();
+  expect(await saveVersion(page, id)).toBeNaN();
   await expect(history.getByRole("status")).toHaveText("No changes since the last version");
 
   // Edit, save a second version.
+  await page.getByRole("button", { name: "Close panel" }).click();
   await editor.click();
   await page.keyboard.press("Control+End");
   await page.keyboard.press("Meta+ArrowDown");
   await page.keyboard.press("Enter");
   await page.keyboard.type("Added later");
-  await settled();
-  const second = await saveVersion();
+  await settled(page);
+  await openHistory(page);
+  const second = await saveVersion(page, id);
   expect(second).toBeGreaterThan(first);
 
   // The first version shows the first draft, with formatting, and not the later edit.
-  await history.getByRole("link", { name: `Version ${first}`, exact: true }).click();
+  await history.getByRole("link", { name: new RegExp(`^Version ${first}\\b`) }).click();
   await expect(page.getByText("(read-only)")).toBeVisible();
   const preview = page.locator(".editor-content");
   await expect(preview.locator("h1")).toHaveText("Draft title");
@@ -70,13 +61,11 @@ test("save versions and preview them read-only", async ({ page }) => {
   await expect(preview).not.toContainText("Added later");
 
   // The second one has it.
-  await page.goBack();
-  await history.getByRole("link", { name: `Version ${second}`, exact: true }).click();
+  await openHistory(page);
+  await history.getByRole("link", { name: new RegExp(`^Version ${second}\\b`) }).click();
   await expect(page.locator(".editor-content")).toContainText("Added later");
+  await page.getByRole("link", { name: "Back to editing" }).click();
+  await expect(page).toHaveURL(new RegExp(`/d/${id}$`));
 
-  // Clean up.
-  await page.goto("/");
-  page.on("dialog", (d) => d.accept());
-  await page.locator("li", { hasText: id }).getByRole("button", { name: "Delete" }).click();
-  await expect(page.locator("li", { hasText: id })).toHaveCount(0);
+  await deleteDoc(page, id);
 });

@@ -19,15 +19,16 @@ export async function loader({ params }: Route.LoaderArgs) {
 export default function DocVersion({ loaderData }: Route.ComponentProps) {
   const { docId, seq, blocks } = loaderData;
   return (
-    <main className="mx-auto max-w-3xl px-6 py-8">
-      <nav className="mb-6 text-sm">
-        <Link to={`/d/${docId}`} className="text-gray-500 hover:underline">
-          ← Back to {docId}
+    <>
+      <div className="zen-chrome fixed right-6 top-5 z-10 flex items-center gap-4 text-xs text-faint">
+        <span>Version {seq} (read-only)</span>
+        <Link to={`/d/${docId}`} className="text-ink underline decoration-accent underline-offset-4">
+          Back to editing
         </Link>
-      </nav>
-      <h1 className="mb-1 truncate text-xl font-semibold">{docId}</h1>
-      <p className="mb-4 text-sm text-gray-500">Version {seq} (read-only)</p>
-      <BlocksView blocks={blocks} />
-    </main>
+      </div>
+      <article className="mx-auto max-w-[680px] px-6 pb-32 pt-28">
+        <BlocksView blocks={blocks} />
+      </article>
+    </>
   );
 }

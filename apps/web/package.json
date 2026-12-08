@@ -7,7 +7,8 @@
     "dev": "react-router dev",
     "start": "react-router-serve ./build/server/index.js",
     "typecheck": "react-router typegen && tsc",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
@@ -18,7 +19,8 @@
     "@types/react-dom": "^19.3.0",
     "tailwindcss": "^4.2.2",
     "typescript": "^5.9.3",
-    "vite": "^8.0.3"
+    "vite": "^8.0.3",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "@crdt-store/client": "workspace:^",

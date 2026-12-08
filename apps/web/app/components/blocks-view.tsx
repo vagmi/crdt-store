@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import type { Block, Span } from "~/lib/lexical-preview";
+import { isSafeLink } from "~/lib/links";
+import { type Block, type Span, isLinkInline } from "~/lib/lexical-preview";
 
 function SpanView({ span }: { span: Span }) {
   let node: ReactNode = span.text;
-  if (span.code) node = <code className="rounded bg-gray-100 px-1 dark:bg-gray-800">{node}</code>;
+  if (span.code) node = <code className="rounded bg-paper-sunken px-1">{node}</code>;
   if (span.bold) node = <strong>{node}</strong>;
   if (span.italic) node = <em>{node}</em>;
   if (span.underline) node = <u>{node}</u>;
@@ -14,9 +15,18 @@ function SpanView({ span }: { span: Span }) {
 function Inline({ block }: { block: Block }) {
   return (
     <>
-      {block.spans.map((s, i) => (
-        <SpanView key={i} span={s} />
-      ))}
+      {block.inlines.map((item, i) => {
+        if (!isLinkInline(item)) return <SpanView key={i} span={item} />;
+        const text = item.spans.map((s, j) => <SpanView key={j} span={s} />);
+        // Stored URLs come from any collaborator: only allowed protocols become links.
+        return isSafeLink(item.link) ? (
+          <a key={i} href={item.link} target="_blank" rel="noopener noreferrer">
+            {text}
+          </a>
+        ) : (
+          <span key={i}>{text}</span>
+        );
+      })}
     </>
   );
 }
@@ -60,9 +70,9 @@ function BlockView({ block }: { block: Block }) {
 /** Read-only rendering of a saved version, styled like the editor. */
 export function BlocksView({ blocks }: { blocks: Block[] }) {
   return (
-    <div className="editor-content rounded-md border border-gray-200 px-4 py-3 dark:border-gray-800">
+    <div className="editor-content">
       {blocks.length === 0 ? (
-        <p className="text-gray-400">Empty</p>
+        <p className="text-faint">Empty</p>
       ) : (
         blocks.map((b, i) => <BlockView key={i} block={b} />)
       )}
