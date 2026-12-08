@@ -1,6 +1,7 @@
 # crdt-store — Architecture & Plan
 
-Status: draft, 2026-12-07. Phase 0 done (see `migrations/` for the live schema).
+Status: draft, 2026-12-07. Phases 0 and 1 done. `migrations/` holds the live schema;
+`crates/crdt-store-core/src/doc_store.rs` documents the storage invariants.
 
 A Rust service that stores and syncs Yjs (yrs) documents. Postgres is the hot store and
 object storage (GCS first, via `object_store`) is the cold store. It ships with TypeScript and
@@ -121,10 +122,17 @@ The log grows without bound, so it has to be compacted.
 
 ### 3.5 Archiver (hot → cold) and loader
 
-- **Archive:** For a doc idle for more than `ARCHIVE_AFTER` (for example 7d): compact it, PUT
-  the snapshot to `{location}/docs/{doc_id}/snapshots/{seq:020}.ybin`, PUT the manifest
-  `{location}/docs/{doc_id}/manifest.json`, then in one PG transaction set
-  `docs.cold_seq = S, docs.tier = 'cold'` and delete the hot snapshot rows.
+- **Archive** (`DocStore::archive`, implemented): under the doc's advisory lock, fold base +
+  updates, PUT the snapshot to
+  `{location}/docs/{doc_id}/{generation}/snapshots/{seq:020}.ybin`, then in the same PG
+  transaction set `docs.cold_seq = S, docs.tier = 'cold'` and delete the hot snapshot and
+  update rows `<= S`. The *scheduler* (archive docs idle for more than `ARCHIVE_AFTER`, for
+  example 7d) is phase 3.
+  - No manifest object: `docs.cold_seq` points at the current snapshot, and the zero-padded
+    keys list in seq order, which is enough to recover the latest one without Postgres.
+  - `generation` is a UUID drawn when the doc row is created. Deleting a doc and re-creating
+    the same id gets a new prefix, so snapshots left behind by a crash mid-delete can never be
+    read as the new doc's.
   - Order matters. The object write must succeed **before** the PG delete. A crash in between
     leaves a duplicate, never a loss.
   - Snapshot keys include the seq, so they are never reused, and archiving runs under the
@@ -133,9 +141,29 @@ The log grows without bound, so it has to be compacted.
     this and logs a warning. GCS enforces it, so `put_if_absent` stays as a second line of defence.
 - **History (G5):** The same snapshot write can run periodically for hot docs (for example
   hourly when the doc has changed). Old snapshots are pruned by a retention policy.
-- **Load:** latest hot snapshot, or the cold snapshot when `tier = 'cold'`, plus `doc_updates`
-  with `seq > base_seq`. A cold doc that receives a write becomes hot again: new updates go to
-  PG as usual. The cold snapshot stays the base until the next compaction writes a hot snapshot.
+- **Load:** the base is whichever covers more of the latest hot snapshot and the cold
+  snapshot at `cold_seq`; add `doc_updates` with `seq > base_seq`. Read in one REPEATABLE READ
+  transaction so a concurrent compaction can't pair a new base with an old update list. A cold
+  doc that receives a write keeps the cold base until the next compaction writes a hot
+  snapshot (`tier` goes back to `'hot'`).
+
+### 3.7 yrs pending-update bug (found in phase 1)
+
+yrs 0.28.2 (latest at the time of writing) can leave an update *stuck pending* when updates are applied one
+at a time out of causal order, even after every dependency has arrived; the visible doc then
+lacks content. The data is not lost: `encode_state_as_update_v1` includes pending structs,
+and decoding that into a fresh `Doc` integrates them.
+
+- Storage is unaffected: `yjs::build_doc` (used by every load) re-encodes into a fresh doc
+  while pending data remains and progress is made. Covered by
+  `stuck_pending_updates_are_integrated` and a 1000-seed property test (5000 checked once).
+- **Phase 2 must handle it for the live in-memory doc.** After applying an update, if
+  `has_missing_updates()` is still true, the DocActor should rebuild its doc from the encoded
+  state (and re-attach observers), or at least do so when a later update arrives.
+- Related, expected behaviour: while updates are pending, re-encoding folds their delete sets
+  in, so the visible text of a reloaded doc can differ temporarily from one that applied the
+  same updates live. Both converge once the dependencies arrive.
+- Worth reporting upstream with the seed-970 history as a repro.
 
 ### 3.6 Memory eviction
 
@@ -148,10 +176,11 @@ When a doc has had no connections and no writes for `IDLE_EVICT`
 
 ```sql
 create table docs (
-  id            text primary key,           -- caller-supplied or generated
+  id            text primary key,           -- caller-supplied [A-Za-z0-9_-]{1,128}, or UUIDv7
+  generation    uuid not null default gen_random_uuid(),  -- object-store prefix, see §3.5
   created_at    timestamptz not null default now(),
   updated_at    timestamptz not null default now(),
-  tier          text not null default 'hot', -- 'hot' | 'cold'
+  tier          text not null default 'hot', -- where the base snapshot lives: 'hot' | 'cold'
   next_seq      bigint not null default 1,    -- allocator (see note)
   cold_seq      bigint,                       -- seq covered by latest cold snapshot
   metadata      jsonb not null default '{}'
@@ -258,8 +287,8 @@ runs, which breaks G1. We implement the small amount of y-protocols handling our
 
 | # | Deliverable | Exit criteria |
 |---|---|---|
-| **0** | Workspace skeleton, config, migrations, object store adapter; PG via existing `DATABASE_URL`, GCS bucket `crdt-store-prod` | `cargo test` is green against local PG; ignored object-store test passes against GCS |
-| **1** | Core storage: PG repo (append, load, compact), object store adapter, load path | Property test: random update streams + compaction + archive/load produce the same doc state |
+| **0** ✅ | Workspace skeleton, config, migrations, object store adapter; PG via existing `DATABASE_URL`, GCS bucket `crdt-store-prod` | `cargo test` is green against local PG; ignored object-store test passes against GCS |
+| **1** ✅ | Core storage: `DocStore` (create, append, load, updates_since, compact, archive, delete) | Done: random-history test (30 seeds, against PG, out-of-order delivery), concurrency test, 1000-seed fold property test, GCS cold round-trip (ignored test) |
 | **2** | Server: DocActor with group commit, WS sync, REST, tokens | Two `y-websocket` browser clients converge; **crash test**: kill -9 under load, then every acked update is present |
 | **3** | Archiver + history snapshots, idle eviction | Cold doc round-trips through GCS (in-memory store in regular tests) |
 | **4** | TS sdk + client, Rust client | E2E tests in CI; example app |
@@ -277,11 +306,12 @@ Phases 1–2 are the core. Everything after that is incremental.
    stays, since it costs nothing.
 3. The API is our own; no compatibility with other Yjs servers.
 4. Auth uses only tokens issued by this service (server token + minted client tokens).
-5. Local dev: Postgres via the existing `DATABASE_URL` (no docker). Object storage is GCS from the
+5. Doc IDs: callers may choose them (`[A-Za-z0-9_-]{1,128}`); otherwise the server generates a
+   UUIDv7.
+6. Local dev: Postgres via the existing `DATABASE_URL` (no docker). Object storage is GCS from the
    start (`gs://crdt-store-prod/prod`); regular tests use the in-memory store, and the ignored
    `object_store` test hits the real bucket. No local S3 emulator.
 
 ## 10. Open questions
 
-1. **Doc IDs**: caller-supplied or server-generated only? Recommendation: allow both.
-2. **Client-side encryption** of the offline IndexedDB cache: in scope?
+1. **Client-side encryption** of the offline IndexedDB cache: in scope?

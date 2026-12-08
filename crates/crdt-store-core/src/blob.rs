@@ -7,6 +7,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, aws::AmazonS3Builder,
     gcp::GoogleCloudStorageBuilder, local::LocalFileSystem, memory::InMemory, path::Path,
@@ -129,6 +130,23 @@ impl BlobStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Keys under `prefix`, relative to the configured location.
+    pub async fn list(&self, prefix: &Path) -> Result<Vec<Path>> {
+        self.inner
+            .list(Some(prefix))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+    }
+
+    /// Deletes every key under `prefix`.
+    pub async fn delete_prefix(&self, prefix: &Path) -> Result<()> {
+        for key in self.list(prefix).await? {
+            self.delete(&key).await?;
+        }
+        Ok(())
     }
 
     /// Probes the store: write, read back, create-only write, delete. Run at startup so

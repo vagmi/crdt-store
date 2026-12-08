@@ -28,3 +28,48 @@ async fn object_store_round_trip() {
     store.delete(&key).await.unwrap();
     assert_eq!(store.get(&key).await.unwrap(), None);
 }
+
+/// Archives a doc to the configured store, loads it back cold, writes to it again and
+/// deletes it. Needs both DATABASE_URL and the CRDT_STORE_* vars.
+#[sqlx::test(migrator = "crdt_store_core::db::MIGRATOR")]
+#[ignore = "talks to a real object store; run with --ignored"]
+async fn cold_doc_round_trip(pool: sqlx::PgPool) {
+    use crdt_store_core::{ArchiveOutcome, DocId, DocStore, Tier};
+    use yrs::{GetString, ReadTxn, Text, Transact};
+
+    let docs = DocStore::new(pool, store());
+    let id = DocId::new(format!("it-{}", uuid::Uuid::new_v4())).unwrap();
+    docs.create(Some(id.clone())).await.unwrap();
+
+    let author = yrs::Doc::new();
+    let text = author.get_or_insert_text("t");
+    let edit = |s: &str| {
+        let mut txn = author.transact_mut();
+        let sv = txn.state_vector();
+        let len = text.len(&txn);
+        text.insert(&mut txn, len, s);
+        txn.encode_state_as_update_v1(&sv)
+    };
+    let first = [edit("hello "), edit("cold ")];
+    docs.append(&id, &first, None).await.unwrap();
+    assert_eq!(
+        docs.archive(&id).await.unwrap(),
+        ArchiveOutcome::Archived { seq: 2 }
+    );
+    assert_eq!(docs.tier(&id).await.unwrap(), Tier::Cold);
+
+    docs.append(&id, &[edit("world")], None).await.unwrap();
+    let loaded = docs.load(&id).await.unwrap();
+    assert_eq!(loaded.base_seq, 2);
+    let doc = loaded.build_doc().unwrap();
+    let t = doc.get_or_insert_text("t");
+    assert_eq!(t.get_string(&doc.transact()), "hello cold world");
+
+    assert!(docs.delete(&id).await.unwrap());
+    let left = docs
+        .blobs()
+        .list(&Path::from(format!("docs/{id}")))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
