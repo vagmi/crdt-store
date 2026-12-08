@@ -65,6 +65,26 @@ async fn cold_doc_round_trip(pool: sqlx::PgPool) {
     let t = doc.get_or_insert_text("t");
     assert_eq!(t.get_string(&doc.transact()), "hello cold world");
 
+    // History: a snapshot after the new write, listed alongside the archive.
+    assert_eq!(
+        docs.snapshot(&id).await.unwrap(),
+        crdt_store_core::SnapshotOutcome::Created { seq: 3 }
+    );
+    let seqs: Vec<i64> = docs
+        .list_snapshots(&id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.seq)
+        .collect();
+    assert_eq!(seqs, [3, 2]);
+    let v2 = docs.get_snapshot(&id, 2).await.unwrap().unwrap();
+    let old = crdt_store_core::yjs::build_doc(Some(&v2), []).unwrap();
+    assert_eq!(
+        old.get_or_insert_text("t").get_string(&old.transact()),
+        "hello cold "
+    );
+
     assert!(docs.delete(&id).await.unwrap());
     let left = docs
         .blobs()

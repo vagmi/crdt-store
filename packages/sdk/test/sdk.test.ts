@@ -87,4 +87,31 @@ describe("CrdtStore", () => {
       status: 400,
     });
   });
+
+  it("saves, lists and fetches versions", async () => {
+    const id = newId();
+    await store.createDoc(id);
+    await expect(store.createSnapshot(id)).rejects.toMatchObject({ status: 400 });
+
+    const author = new Y.Doc();
+    const text = author.getText("t");
+    text.insert(0, "first");
+    await store.applyUpdate(id, Y.encodeStateAsUpdate(author));
+    expect(await store.createSnapshot(id)).toEqual({ seq: 1, created: true });
+    expect(await store.createSnapshot(id)).toEqual({ seq: 1, created: false });
+
+    const sv = Y.encodeStateVector(author);
+    text.insert(5, " second");
+    await store.applyUpdate(id, Y.encodeStateAsUpdate(author, sv));
+    expect(await store.createSnapshot(id)).toEqual({ seq: 2, created: true });
+
+    const versions = await store.listSnapshots(id);
+    expect(versions.map((v) => v.seq)).toEqual([2, 1]);
+    expect(versions[0]!.size).toBeGreaterThan(0);
+
+    const v1 = new Y.Doc();
+    Y.applyUpdate(v1, (await store.getSnapshot(id, 1))!);
+    expect(v1.getText("t").toString()).toBe("first");
+    expect(await store.getSnapshot(id, 7)).toBeNull();
+  });
 });

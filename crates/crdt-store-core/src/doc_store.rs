@@ -20,7 +20,7 @@
 //! - `load` reads in one REPEATABLE READ transaction, so it can never pair a new snapshot with
 //!   an update list from before compaction, or vice versa.
 
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, time::Duration};
 
 use bytes::Bytes;
 use object_store::path::Path;
@@ -93,6 +93,27 @@ pub enum ArchiveOutcome {
     /// The doc has never been written to; there is nothing to archive.
     Empty,
     /// Another compaction or archive of this doc is running.
+    Busy,
+}
+
+/// A snapshot in the object store (an archive or a history version).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// Covers every update with seq <= this.
+    pub seq: i64,
+    pub size: u64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotOutcome {
+    /// A new history snapshot covering every update up to `seq`.
+    Created { seq: i64 },
+    /// Nothing changed since the latest snapshot at `seq`.
+    Unchanged { seq: i64 },
+    /// The doc has never been written to.
+    Empty,
+    /// Another compaction, archive or snapshot of this doc is running.
     Busy,
 }
 
@@ -374,11 +395,15 @@ impl DocStore {
             tracing::info!(doc = %id, seq, "cold snapshot already present, reusing it");
         }
 
-        sqlx::query("update docs set tier = 'cold', cold_seq = $2 where id = $1")
-            .bind(id.as_str())
-            .bind(seq)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update docs set tier = 'cold', cold_seq = $2,
+                history_seq = greatest(history_seq, $2), history_at = now()
+             where id = $1",
+        )
+        .bind(id.as_str())
+        .bind(seq)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("delete from doc_snapshots where doc_id = $1 and seq <= $2")
             .bind(id.as_str())
             .bind(seq)
@@ -393,6 +418,142 @@ impl DocStore {
 
         tracing::debug!(doc = %id, seq, "archived");
         Ok(ArchiveOutcome::Archived { seq })
+    }
+
+    /// Writes the doc's current state to the object store as a history version, without
+    /// changing anything in Postgres except the doc's `history_seq`.
+    pub async fn snapshot(&self, id: &DocId) -> Result<SnapshotOutcome> {
+        let mut tx = self.pool.begin().await?;
+        if !try_doc_lock(&mut tx, id).await? {
+            return Ok(SnapshotOutcome::Busy);
+        }
+        let row = doc_row(&mut tx, id).await?;
+        if row.last_seq == 0 {
+            return Ok(SnapshotOutcome::Empty);
+        }
+        let history_seq: Option<i64> =
+            sqlx::query_scalar("select history_seq from docs where id = $1")
+                .bind(id.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+        if history_seq == Some(row.last_seq) {
+            return Ok(SnapshotOutcome::Unchanged { seq: row.last_seq });
+        }
+        let base = self.read_base(&mut tx, id, &row).await?;
+        let updates = updates_after(&mut tx, id, base.seq).await?;
+        let seq = updates.last().map_or(base.seq, |u| u.seq);
+        let state = if updates.is_empty() {
+            base.state.unwrap_or_default()
+        } else {
+            yjs::fold(
+                base.state.as_deref(),
+                updates.iter().map(|u| u.payload.as_slice()),
+            )?
+            .state
+        };
+        self.blobs
+            .put_if_absent(&snapshot_key(id, row.generation, seq), Bytes::from(state))
+            .await?;
+        sqlx::query("update docs set history_seq = $2, history_at = now() where id = $1")
+            .bind(id.as_str())
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(SnapshotOutcome::Created { seq })
+    }
+
+    /// Snapshots in the object store (history versions and archives), newest first.
+    pub async fn list_snapshots(&self, id: &DocId) -> Result<Vec<SnapshotInfo>> {
+        let mut conn = self.pool.acquire().await?;
+        let row = doc_row(&mut conn, id).await?;
+        drop(conn);
+        let prefix = Path::from(format!("docs/{id}/{}/snapshots", row.generation));
+        let mut out: Vec<SnapshotInfo> = self
+            .blobs
+            .list_meta(&prefix)
+            .await?
+            .into_iter()
+            .filter_map(|m| {
+                let seq = m.location.filename()?.strip_suffix(".ybin")?.parse().ok()?;
+                Some(SnapshotInfo {
+                    seq,
+                    size: m.size,
+                    created_at_ms: m.last_modified.timestamp_millis(),
+                })
+            })
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.seq));
+        Ok(out)
+    }
+
+    /// One snapshot's state (a v1 update), or `None` if there is none at `seq`.
+    pub async fn get_snapshot(&self, id: &DocId, seq: i64) -> Result<Option<Vec<u8>>> {
+        let mut conn = self.pool.acquire().await?;
+        let row = doc_row(&mut conn, id).await?;
+        drop(conn);
+        Ok(self
+            .blobs
+            .get(&snapshot_key(id, row.generation, seq))
+            .await?
+            .map(|b| b.to_vec()))
+    }
+
+    /// Deletes all but the newest `keep` snapshots. The one the doc's cold base points at
+    /// is never deleted. Returns how many were deleted, or `None` if the doc was busy.
+    pub async fn prune_snapshots(&self, id: &DocId, keep: usize) -> Result<Option<usize>> {
+        let mut tx = self.pool.begin().await?;
+        if !try_doc_lock(&mut tx, id).await? {
+            return Ok(None);
+        }
+        let row = doc_row(&mut tx, id).await?;
+        let snapshots = self.list_snapshots(id).await?;
+        let mut deleted = 0;
+        for snap in snapshots.iter().skip(keep) {
+            if Some(snap.seq) == row.cold_seq {
+                continue;
+            }
+            self.blobs
+                .delete(&snapshot_key(id, row.generation, snap.seq))
+                .await?;
+            deleted += 1;
+        }
+        tx.commit().await?;
+        Ok(Some(deleted))
+    }
+
+    /// Docs with data still in Postgres and no writes for `idle`, oldest first.
+    pub async fn archive_candidates(&self, idle: Duration, limit: u32) -> Result<Vec<DocId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "select id from docs
+             where updated_at < now() - make_interval(secs => $1)
+               and ((tier = 'hot' and next_seq > 1)
+                    or (tier = 'cold' and next_seq - 1 > coalesce(cold_seq, 0)))
+             order by updated_at
+             limit $2",
+        )
+        .bind(idle.as_secs_f64())
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().filter_map(|i| DocId::new(i).ok()).collect())
+    }
+
+    /// Docs changed since their latest snapshot, whose latest snapshot is older than
+    /// `interval` (or that have none), least recently snapshotted first.
+    pub async fn history_candidates(&self, interval: Duration, limit: u32) -> Result<Vec<DocId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "select id from docs
+             where next_seq - 1 > coalesce(history_seq, 0)
+               and (history_at is null or history_at < now() - make_interval(secs => $1))
+             order by history_at nulls first
+             limit $2",
+        )
+        .bind(interval.as_secs_f64())
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().filter_map(|i| DocId::new(i).ok()).collect())
     }
 
     /// The doc's tier, or `NotFound`.

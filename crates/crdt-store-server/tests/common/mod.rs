@@ -8,6 +8,7 @@ use crdt_store_core::{BlobStore, DocId, DocStore, StorageBackend, StorageConfig}
 use crdt_store_server::{
     AppState, Config,
     doc_actor::{ActorConfig, MSG_PERSISTED},
+    maintenance::MaintenanceConfig,
     serve,
 };
 use futures::{SinkExt, StreamExt};
@@ -43,6 +44,11 @@ pub fn test_config(actor: ActorConfig) -> Config {
         max_update_bytes: 4 << 20,
         cors_origins: vec![],
         actor,
+        // Tests drive maintenance explicitly with `maintenance::run_once`.
+        maintenance: MaintenanceConfig {
+            interval: None,
+            ..MaintenanceConfig::default()
+        },
         storage: StorageConfig {
             backend: StorageBackend::Memory,
             bucket: String::new(),

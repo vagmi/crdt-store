@@ -600,3 +600,155 @@ async fn info_and_list(pool: PgPool) {
         ["c"]
     );
 }
+
+async fn append_text(
+    store: &DocStore,
+    d: &DocId,
+    c: &Client,
+    rng: &mut StdRng,
+    n: usize,
+) -> Vec<Vec<u8>> {
+    let batch: Vec<_> = (0..n).map(|_| c.edit(rng)).collect();
+    store.append(d, &batch, None).await.unwrap();
+    batch
+}
+
+#[sqlx::test(migrator = "crdt_store_core::db::MIGRATOR")]
+async fn history_snapshots(pool: PgPool) {
+    use crdt_store_core::SnapshotOutcome;
+    let store = store(pool);
+    let d = store.create(Some(id("h"))).await.unwrap();
+    let c = Client::new(1);
+    let mut rng = StdRng::seed_from_u64(11);
+
+    assert_eq!(store.snapshot(&d).await.unwrap(), SnapshotOutcome::Empty);
+    assert!(store.list_snapshots(&d).await.unwrap().is_empty());
+
+    let mut all = append_text(&store, &d, &c, &mut rng, 3).await;
+    assert_eq!(
+        store.snapshot(&d).await.unwrap(),
+        SnapshotOutcome::Created { seq: 3 }
+    );
+    assert_eq!(
+        store.snapshot(&d).await.unwrap(),
+        SnapshotOutcome::Unchanged { seq: 3 }
+    );
+    let v3 = text_of(&c.doc);
+
+    all.extend(append_text(&store, &d, &c, &mut rng, 2).await);
+    assert_eq!(
+        store.snapshot(&d).await.unwrap(),
+        SnapshotOutcome::Created { seq: 5 }
+    );
+
+    let list = store.list_snapshots(&d).await.unwrap();
+    assert_eq!(
+        list.iter().map(|s| s.seq).collect::<Vec<_>>(),
+        [5, 3],
+        "newest first"
+    );
+    assert!(list.iter().all(|s| s.size > 0 && s.created_at_ms > 0));
+
+    // Each snapshot is the doc as of its seq.
+    let snap3 = store.get_snapshot(&d, 3).await.unwrap().unwrap();
+    assert_eq!(text_of(&yjs::build_doc(Some(&snap3), []).unwrap()), v3);
+    assert_eq!(store.get_snapshot(&d, 4).await.unwrap(), None);
+
+    // Snapshots leave the hot data alone.
+    assert_eq!(store.tier(&d).await.unwrap(), Tier::Hot);
+    assert_eq!(store.load(&d).await.unwrap().updates.len(), 5);
+    assert_matches(&store, &d, &all, all.len(), "after snapshots").await;
+
+    // Archiving at the same seq reuses the existing object.
+    assert_eq!(
+        store.archive(&d).await.unwrap(),
+        ArchiveOutcome::Archived { seq: 5 }
+    );
+    assert_eq!(store.list_snapshots(&d).await.unwrap().len(), 2);
+    assert_eq!(
+        store.snapshot(&d).await.unwrap(),
+        SnapshotOutcome::Unchanged { seq: 5 }
+    );
+    assert_matches(&store, &d, &all, all.len(), "after archive").await;
+}
+
+#[sqlx::test(migrator = "crdt_store_core::db::MIGRATOR")]
+async fn pruning_keeps_the_newest_and_the_cold_base(pool: PgPool) {
+    let store = store(pool);
+    let d = store.create(Some(id("p"))).await.unwrap();
+    let c = Client::new(1);
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut all = Vec::new();
+
+    all.extend(append_text(&store, &d, &c, &mut rng, 2).await);
+    store.archive(&d).await.unwrap(); // cold base at 2
+    for _ in 0..3 {
+        all.extend(append_text(&store, &d, &c, &mut rng, 2).await);
+        store.snapshot(&d).await.unwrap(); // 4, 6, 8
+    }
+    let seqs = |s: Vec<crdt_store_core::SnapshotInfo>| s.iter().map(|s| s.seq).collect::<Vec<_>>();
+    assert_eq!(seqs(store.list_snapshots(&d).await.unwrap()), [8, 6, 4, 2]);
+
+    assert_eq!(store.prune_snapshots(&d, 1).await.unwrap(), Some(2));
+    assert_eq!(
+        seqs(store.list_snapshots(&d).await.unwrap()),
+        [8, 2],
+        "cold base kept"
+    );
+    assert_matches(&store, &d, &all, all.len(), "after prune").await;
+}
+
+#[sqlx::test(migrator = "crdt_store_core::db::MIGRATOR")]
+async fn maintenance_candidates(pool: PgPool) {
+    use std::time::Duration;
+    let store = store(pool);
+    let c = Client::new(1);
+    let mut rng = StdRng::seed_from_u64(13);
+    let empty = store.create(Some(id("empty"))).await.unwrap();
+    let busy = store.create(Some(id("busy"))).await.unwrap();
+    append_text(&store, &busy, &c, &mut rng, 1).await;
+    let zero = Duration::ZERO;
+
+    // Never-written docs are never candidates.
+    let archive = store.archive_candidates(zero, 10).await.unwrap();
+    assert_eq!(archive, std::slice::from_ref(&busy));
+    assert!(!archive.contains(&empty));
+    assert!(
+        store
+            .archive_candidates(Duration::from_secs(3600), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not idle long enough"
+    );
+    assert_eq!(
+        store.history_candidates(zero, 10).await.unwrap(),
+        std::slice::from_ref(&busy)
+    );
+
+    // Archiving covers both.
+    store.archive(&busy).await.unwrap();
+    assert!(store.archive_candidates(zero, 10).await.unwrap().is_empty());
+    assert!(store.history_candidates(zero, 10).await.unwrap().is_empty());
+
+    // A write to a cold doc makes it a candidate again.
+    append_text(&store, &busy, &c, &mut rng, 1).await;
+    assert_eq!(
+        store.archive_candidates(zero, 10).await.unwrap(),
+        std::slice::from_ref(&busy)
+    );
+    assert_eq!(
+        store.history_candidates(zero, 10).await.unwrap(),
+        std::slice::from_ref(&busy)
+    );
+    // ...but not for history if the last snapshot is recent.
+    store.snapshot(&busy).await.unwrap();
+    append_text(&store, &busy, &c, &mut rng, 1).await;
+    assert!(
+        store
+            .history_candidates(Duration::from_secs(3600), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

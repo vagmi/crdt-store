@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod doc_actor;
 pub mod http;
+pub mod maintenance;
 pub mod presence;
 pub mod registry;
 pub mod ws;
@@ -80,12 +81,18 @@ pub async fn connect(config: Config) -> anyhow::Result<AppState> {
     Ok(AppState::new(DocStore::new(pool, blobs), config))
 }
 
+/// Serves the app and runs background maintenance until `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
     state: AppState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, app(state))
+    let maintenance = maintenance::spawn(state.registry.clone(), state.config.maintenance.clone());
+    let result = axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown)
-        .await
+        .await;
+    if let Some(m) = maintenance {
+        m.abort();
+    }
+    result
 }

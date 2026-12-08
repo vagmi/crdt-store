@@ -5,7 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, bail};
 use crdt_store_core::StorageConfig;
 
-use crate::{auth::MIN_SERVER_TOKEN_LEN, doc_actor::ActorConfig};
+use crate::{auth::MIN_SERVER_TOKEN_LEN, doc_actor::ActorConfig, maintenance::MaintenanceConfig};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -19,6 +19,7 @@ pub struct Config {
     /// Browser origins allowed to call the HTTP API directly. Empty = no CORS headers.
     pub cors_origins: Vec<String>,
     pub actor: ActorConfig,
+    pub maintenance: MaintenanceConfig,
     pub storage: StorageConfig,
 }
 
@@ -87,6 +88,33 @@ impl Config {
                     500,
                 )?,
                 ..ActorConfig::default()
+            },
+            maintenance: {
+                // 0 disables a step.
+                let secs = |name: &str, default: u64| -> anyhow::Result<Option<Duration>> {
+                    let v: u64 = parse(var(name), name, default)?;
+                    Ok((v > 0).then(|| Duration::from_secs(v)))
+                };
+                let d = MaintenanceConfig::default();
+                MaintenanceConfig {
+                    interval: secs(
+                        "CRDT_STORE_MAINTENANCE_INTERVAL_SECS",
+                        d.interval.map_or(0, |x| x.as_secs()),
+                    )?,
+                    archive_after: secs(
+                        "CRDT_STORE_ARCHIVE_AFTER_SECS",
+                        d.archive_after.map_or(0, |x| x.as_secs()),
+                    )?,
+                    history_every: secs(
+                        "CRDT_STORE_HISTORY_INTERVAL_SECS",
+                        d.history_every.map_or(0, |x| x.as_secs()),
+                    )?,
+                    history_keep: parse(
+                        var("CRDT_STORE_HISTORY_KEEP"),
+                        "CRDT_STORE_HISTORY_KEEP",
+                        d.history_keep,
+                    )?,
+                }
             },
             storage: StorageConfig::from_env()?,
         })

@@ -141,6 +141,11 @@ impl BlobStore {
             .await
     }
 
+    /// Keys under `prefix` with size and modification time.
+    pub async fn list_meta(&self, prefix: &Path) -> Result<Vec<object_store::ObjectMeta>> {
+        self.inner.list(Some(prefix)).try_collect().await
+    }
+
     /// Deletes every key under `prefix`.
     pub async fn delete_prefix(&self, prefix: &Path) -> Result<()> {
         for key in self.list(prefix).await? {

@@ -9,6 +9,9 @@
 //! | POST   | /v1/docs/{id}/token        | server         | mint a client token                  |
 //! | GET    | /v1/docs/{id}/state        | server, client | state as a v1 update (`?sv=` diff)   |
 //! | POST   | /v1/docs/{id}/updates      | server, writer | apply a v1 update; 204 once durable  |
+//! | GET    | /v1/docs/{id}/snapshots    | server, client | history versions, newest first       |
+//! | POST   | /v1/docs/{id}/snapshots    | server, writer | take a snapshot now                  |
+//! | GET    | /v1/docs/{id}/snapshots/{seq} | server, client | one version as a v1 update        |
 //! | GET    | /v1/docs/{id}/ws?token=    | server, client | WebSocket sync                       |
 
 use std::time::Duration;
@@ -22,7 +25,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use crdt_store_core::{DocId, DocInfo, StoreError, Tier};
+use crdt_store_core::{DocId, DocInfo, SnapshotOutcome, StoreError, Tier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use yrs::{StateVector, updates::decoder::Decode};
@@ -47,6 +50,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/docs/{id}/token", post(mint_token))
         .route("/v1/docs/{id}/state", get(get_state))
         .route("/v1/docs/{id}/updates", post(post_update))
+        .route(
+            "/v1/docs/{id}/snapshots",
+            get(list_snapshots).post(create_snapshot),
+        )
+        .route("/v1/docs/{id}/snapshots/{seq}", get(get_snapshot))
         .route("/v1/docs/{id}/ws", get(ws::upgrade))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
@@ -334,4 +342,71 @@ async fn post_update(
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_snapshots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = doc_id(id)?;
+    require(&state, &headers, &id, Perm::Read)?;
+    let snapshots: Vec<_> = state
+        .registry
+        .store()
+        .list_snapshots(&id)
+        .await?
+        .into_iter()
+        .map(|s| json!({ "seq": s.seq, "size": s.size, "created_at": s.created_at_ms }))
+        .collect();
+    Ok(Json(json!({ "snapshots": snapshots })))
+}
+
+async fn get_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, seq)): Path<(String, i64)>,
+) -> Result<Response, ApiError> {
+    let id = doc_id(id)?;
+    require(&state, &headers, &id, Perm::Read)?;
+    let bytes = state
+        .registry
+        .store()
+        .get_snapshot(&id, seq)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
+/// Takes a history snapshot of everything stored so far. Responds 201 with the new seq, or
+/// 200 if nothing changed since the latest snapshot.
+async fn create_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let id = doc_id(id)?;
+    require(&state, &headers, &id, Perm::Write)?;
+    // Compaction, archiving and snapshots share a per-doc try-lock; wait briefly for it.
+    for _ in 0..40 {
+        match state.registry.store().snapshot(&id).await? {
+            SnapshotOutcome::Created { seq } => {
+                return Ok((
+                    StatusCode::CREATED,
+                    Json(json!({ "seq": seq, "created": true })),
+                ));
+            }
+            SnapshotOutcome::Unchanged { seq } => {
+                return Ok((
+                    StatusCode::OK,
+                    Json(json!({ "seq": seq, "created": false })),
+                ));
+            }
+            SnapshotOutcome::Empty => {
+                return Err(ApiError::BadRequest("the document is empty".into()));
+            }
+            SnapshotOutcome::Busy => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    Err(ApiError::Unavailable)
 }

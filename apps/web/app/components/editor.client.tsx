@@ -12,7 +12,7 @@ import {
 } from "@lexkit/editor";
 import { LexicalCollaboration } from "@lexical/react/LexicalCollaborationContext";
 import { $createParagraphNode, $getRoot } from "lexical";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Y from "yjs";
 import { useLocalUser } from "./local-user";
 
@@ -67,8 +67,12 @@ export default function Editor({ docId, serverUrl, initialToken }: Props) {
   const user = useLocalUser();
   const [provider, setProvider] = useState<CrdtStoreProvider | null>(null);
 
+  // The page loader mints a new token on every revalidation (e.g. after saving a version).
+  // Read it through a ref so a new token never rebuilds the editor: rebuilding remounts
+  // Lexical, the provider and the Y.Doc, which loses the selection and makes Lexical
+  // re-normalize (and re-write) the document.
+  const pageToken = useRef<string | null>(initialToken);
   const extensions = useMemo(() => {
-    let firstToken: string | null = initialToken;
     return makeExtensions({
       docId,
       name: user.name,
@@ -79,10 +83,10 @@ export default function Editor({ docId, serverUrl, initialToken }: Props) {
           docId,
           // Use the token from the page load first, then fetch fresh ones on reconnect.
           getToken: async () => {
-            if (firstToken) {
-              const t = firstToken;
-              firstToken = null;
-              return t;
+            const fromPage = pageToken.current;
+            if (fromPage) {
+              pageToken.current = null;
+              return fromPage;
             }
             const res = await fetch(`/d/${encodeURIComponent(docId)}/token`);
             if (!res.ok) throw new Error(`token request failed: ${res.status}`);
@@ -96,7 +100,7 @@ export default function Editor({ docId, serverUrl, initialToken }: Props) {
     });
     // The user's name/color are applied through setLocalUser below, not by rebuilding.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId, serverUrl, initialToken]);
+  }, [docId, serverUrl]);
 
   // Lexical >= 0.4x requires an explicit collaboration context; LexKit 0.1.0 predates that
   // and does not add one, so provide it around LexKit's editor.

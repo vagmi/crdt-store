@@ -8,6 +8,10 @@ delete documents, and edit them together in a LexKit rich-text editor.
 - The browser gets a short-lived per-document token from the loader and connects with
   `@crdt-store/client`'s `CrdtStoreProvider`. On reconnect it fetches a fresh token from
   `/d/:docId/token`.
+- **Version history** under the editor: "Save version" snapshots the stored document now;
+  the server also saves versions on its own (see `CRDT_STORE_HISTORY_INTERVAL_SECS`).
+  Versions open as read-only previews, rendered on the app's server from the stored Yjs
+  state (`app/lib/lexical-preview.ts`) without a Lexical editor. Restore is not built.
 - There are no user accounts: anyone who can reach the app can edit any document.
 
 ## Run it

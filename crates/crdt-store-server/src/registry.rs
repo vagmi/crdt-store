@@ -61,6 +61,16 @@ impl Registry {
         self.inner.next_conn.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Whether `id` has a running actor (open connections or recent requests).
+    pub fn is_active(&self, id: &DocId) -> bool {
+        self.inner
+            .docs
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|e| !e.tx.is_closed())
+    }
+
     /// Number of docs with a running actor.
     pub fn active(&self) -> usize {
         self.inner.docs.lock().unwrap().len()

@@ -12,6 +12,7 @@ pub use blob::BlobStore;
 pub use config::{StorageBackend, StorageConfig};
 pub use doc_id::DocId;
 pub use doc_store::{
-    ArchiveOutcome, CompactOutcome, DocInfo, DocState, DocStore, Tier, UpdatesSince,
+    ArchiveOutcome, CompactOutcome, DocInfo, DocState, DocStore, SnapshotInfo, SnapshotOutcome,
+    Tier, UpdatesSince,
 };
 pub use error::{Result, StoreError};

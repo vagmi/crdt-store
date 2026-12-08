@@ -32,6 +32,16 @@ export interface ClientToken {
   expiresAt: number;
 }
 
+/** A stored version of a document (a history snapshot or an archive). */
+export interface Snapshot {
+  /** The version covers every update up to this sequence number. */
+  seq: number;
+  /** Size in bytes. */
+  size: number;
+  /** Milliseconds since the Unix epoch. */
+  createdAt: number;
+}
+
 export interface CrdtStoreOptions {
   /** Base URL of the crdt-store server, e.g. `http://localhost:8080`. */
   url: string;
@@ -155,6 +165,31 @@ export class CrdtStore {
   async applyUpdate(id: string, update: Uint8Array): Promise<void> {
     const res = await this.request("POST", `/v1/docs/${enc(id)}/updates`, update);
     await this.check(res);
+  }
+
+  /** Stored versions of the doc, newest first. */
+  async listSnapshots(id: string): Promise<Snapshot[]> {
+    const raw = await this.json<{ snapshots: { seq: number; size: number; created_at: number }[] }>(
+      "GET",
+      `/v1/docs/${enc(id)}/snapshots`,
+    );
+    return raw.snapshots.map((s) => ({ seq: s.seq, size: s.size, createdAt: s.created_at }));
+  }
+
+  /** One version as a Yjs v1 update (`Y.applyUpdate(new Y.Doc(), state)`), or null. */
+  async getSnapshot(id: string, seq: number): Promise<Uint8Array | null> {
+    const res = await this.request("GET", `/v1/docs/${enc(id)}/snapshots/${seq}`);
+    if (res.status === 404) return null;
+    await this.check(res);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  /**
+   * Saves the doc's current state as a version. `created` is false when nothing changed
+   * since the latest version. Throws 400 for an empty doc.
+   */
+  async createSnapshot(id: string): Promise<{ seq: number; created: boolean }> {
+    return this.json("POST", `/v1/docs/${enc(id)}/snapshots`);
   }
 
   /** WebSocket URL for a doc (what `@crdt-store/client` connects to). */

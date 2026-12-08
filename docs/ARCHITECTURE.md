@@ -1,6 +1,6 @@
 # crdt-store — Architecture & Plan
 
-Status: draft, 2026-12-07. Phases 0–2 done, phase 4 (TS packages + demo app) mostly done. `migrations/` holds the live schema;
+Status: draft, 2026-12-08. Phases 0–3 done, phase 4 (TS packages + demo app) mostly done. `migrations/` holds the live schema;
 `crates/crdt-store-core/src/doc_store.rs` documents the storage invariants.
 
 A Rust service that stores and syncs Yjs (yrs) documents. Postgres is the hot store and
@@ -135,8 +135,7 @@ The log grows without bound, so it has to be compacted.
   updates, PUT the snapshot to
   `{location}/docs/{doc_id}/{generation}/snapshots/{seq:020}.ybin`, then in the same PG
   transaction set `docs.cold_seq = S, docs.tier = 'cold'` and delete the hot snapshot and
-  update rows `<= S`. The *scheduler* (archive docs idle for more than `ARCHIVE_AFTER`, for
-  example 7d) is phase 3.
+  update rows `<= S`. It also records the snapshot as the latest history version.
   - No manifest object: `docs.cold_seq` points at the current snapshot, and the zero-padded
     keys list in seq order, which is enough to recover the latest one without Postgres.
   - `generation` is a UUID drawn when the doc row is created. Deleting a doc and re-creating
@@ -148,8 +147,26 @@ The log grows without bound, so it has to be compacted.
     doc's advisory lock. We do **not** rely on `PutMode::Create`: some S3-compatible stores ignore
     `If-None-Match: *` and overwrite (Garage v2.3 did, in testing). The startup probe detects
     this and logs a warning. GCS enforces it, so `put_if_absent` stays as a second line of defence.
-- **History (G5):** The same snapshot write can run periodically for hot docs (for example
-  hourly when the doc has changed). Old snapshots are pruned by a retention policy.
+- **History (G5)** (`DocStore::snapshot`): the same snapshot write, without deleting
+  anything from Postgres. `docs.history_seq` / `history_at` record the newest snapshot so
+  unchanged docs are skipped. History is simply the listing of `snapshots/`, archives
+  included. `prune_snapshots(keep)` deletes all but the newest `keep`, never the one
+  `cold_seq` points at.
+- **Maintenance task** (`maintenance.rs`, in the server): every
+  `CRDT_STORE_MAINTENANCE_INTERVAL_SECS` (60s) it
+  1. archives docs with data in Postgres and no writes for `CRDT_STORE_ARCHIVE_AFTER_SECS`
+     (7 days), skipping docs that are open on this server;
+  2. snapshots docs that changed since their latest snapshot, at most every
+     `CRDT_STORE_HISTORY_INTERVAL_SECS` (1 hour; a doc that never had one is snapshotted on
+     the next round);
+  3. prunes to `CRDT_STORE_HISTORY_KEEP` snapshots per doc (0 = keep all).
+
+  At most 100 docs per step per round. Every step takes the per-doc try-lock, so a busy doc
+  is skipped and retried next round, and running it on several servers is safe. A doc can
+  also be snapshotted on demand (`POST /v1/docs/:id/snapshots`, the app's "Save version").
+- **Restore is not built.** A Yjs doc cannot be rolled back; restoring a version means
+  computing edits that turn the current content into the old content (at the Lexical level
+  for rich text) and applying them as new updates.
 - **Load:** the base is whichever covers more of the latest hot snapshot and the cold
   snapshot at `cold_seq`; add `doc_updates` with `seq > base_seq`. Read in one REPEATABLE READ
   transaction so a concurrent compaction can't pair a new base with an old update list. A cold
@@ -235,9 +252,18 @@ The object store is built with `object_store` builders from env vars, not hand-r
 | `CRDT_STORE_ENDPOINT` | `http://localhost:9000` | optional endpoint override (S3-compatible stores, fake GCS) |
 | `CRDT_STORE_LOCATION` | `prod/docs` | folder path (key prefix) inside the bucket; may be empty |
 | (backend creds) | `GOOGLE_SERVICE_ACCOUNT`, `AWS_*`, … | passed through to `*Builder::from_env()` |
-| `CRDT_STORE_AUTH_KEY` | base64 | signing key for tokens |
-| `CRDT_STORE_LISTEN` | `0.0.0.0:8080` | |
-| tuning | `FLUSH_INTERVAL_MS`, `COMPACT_MAX_ROWS`, `ARCHIVE_AFTER`, `IDLE_EVICT` | |
+| `CRDT_STORE_SERVER_TOKEN` | ≥ 24 chars | backend bearer token; client-token signing key is derived from it |
+| `CRDT_STORE_LISTEN` | `0.0.0.0:8080` | default `127.0.0.1:8080` |
+| `CRDT_STORE_MIGRATE` | `false` | skip migrations at startup (default: run them) |
+| `CRDT_STORE_DB_MAX_CONNECTIONS` | `16` | |
+| `CRDT_STORE_MAX_UPDATE_BYTES` | `4194304` | largest update / WS message |
+| `CRDT_STORE_CORS_ORIGINS` | `https://app.example` | comma-separated; unset = no CORS |
+| `CRDT_STORE_IDLE_EVICT_SECS` | `60` | unload a doc from memory after this long unused |
+| `CRDT_STORE_COMPACT_AFTER` | `500` | compact after this many updates |
+| `CRDT_STORE_MAINTENANCE_INTERVAL_SECS` | `60` | 0 disables maintenance |
+| `CRDT_STORE_ARCHIVE_AFTER_SECS` | `604800` | idle time before archiving; 0 disables |
+| `CRDT_STORE_HISTORY_INTERVAL_SECS` | `3600` | min time between history snapshots; 0 disables |
+| `CRDT_STORE_HISTORY_KEEP` | `0` | snapshots kept per doc; 0 = all |
 
 Config is parsed once into a typed `Config` struct (`envy` or `clap` with `env`). Startup fails
 fast on invalid config and runs a `check_store` probe (write, then read, then delete a sentinel
@@ -257,8 +283,9 @@ HTTP endpoints need the server token (backend → server) unless noted otherwise
 | `POST` | `/v1/docs/:id/token` | mint a client token (`{"perm"?, "ttl_secs"?}`; default write, 1h, max 24h) |
 | `GET` | `/v1/docs/:id/state` | full state as a v1 update (`?sv=` for a diff) |
 | `POST` | `/v1/docs/:id/updates` | apply a v1 update; 204 once durable (goes through the doc actor, so live clients see it) |
-| `GET` | `/v1/docs/:id/snapshots` | list history (G5) — *phase 3, not built* |
-| `GET` | `/v1/docs/:id/snapshots/:seq` | fetch a historical snapshot — *phase 3, not built* |
+| `GET` | `/v1/docs/:id/snapshots` | versions, newest first: `{seq, size, created_at}` (server or client token) |
+| `POST` | `/v1/docs/:id/snapshots` | save a version now: 201 `{seq, created: true}`, or 200 if unchanged; 400 if empty (writer) |
+| `GET` | `/v1/docs/:id/snapshots/:seq` | one version as a v1 update (server or client token) |
 | `DELETE` | `/v1/docs/:id` | disconnect everyone, delete hot and cold data |
 | `GET` | `/v1/docs/:id/ws?token=` | WebSocket sync. Auth checked before the upgrade; close codes 4400 policy, 4404 no such doc, 4503 unavailable |
 | `GET` | `/healthz`, `/readyz` | liveness, and readiness (PG + store reachable) |
@@ -304,7 +331,7 @@ runs, which breaks G1. We implement the small amount of y-protocols handling our
 | **0** ✅ | Workspace skeleton, config, migrations, object store adapter; PG via existing `DATABASE_URL`, GCS bucket `crdt-store-prod` | `cargo test` is green against local PG; ignored object-store test passes against GCS |
 | **1** ✅ | Core storage: `DocStore` (create, append, load, updates_since, compact, archive, delete) | Done: random-history test (30 seeds, against PG, out-of-order delivery), concurrency test, 1000-seed fold property test, GCS cold round-trip (ignored test) |
 | **2** ✅ | Server: DocActor with group commit, WS sync, REST, tokens, presence, idle eviction, background compaction | Done: 12 in-process e2e tests (Rust WS clients); **crash test** kills the real binary with SIGKILL mid-stream 3× and every acked edit survives |
-| **3** | Archive scheduler + history snapshots (idle eviction is done, in phase 2) | Cold doc round-trips through GCS (in-memory store in regular tests) |
+| **3** ✅ | Maintenance task (archive, history, prune), snapshot API + SDK, app version history | Done: core tests (snapshots, pruning keeps cold base, candidate selection), 3 server tests, SDK test, Playwright history test, GCS round-trip incl. history (ignored test). Left: restore |
 | **4** ◐ | TS sdk + client ✅, demo app ✅, Rust client | Done: 6 sdk + 7 provider tests against the real server; Playwright e2e (two browsers, formatting, presence, persistence). Left: Rust client, CI |
 | **5** | Ops: metrics (Prometheus), structured logs, graceful shutdown, limits/backpressure | Load test numbers documented |
 
